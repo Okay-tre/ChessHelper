@@ -1,4 +1,5 @@
-import React, { useState, useEffect, useMemo } from 'react';
+```react
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { initializeApp } from 'firebase/app';
 import {
   getAuth,
@@ -7,6 +8,12 @@ import {
   signOut,
   onAuthStateChanged,
 } from 'firebase/auth';
+import {
+  getFirestore,
+  doc,
+  setDoc,
+  getDoc,
+} from 'firebase/firestore';
 import {
   ChevronLeft,
   ChevronRight,
@@ -17,16 +24,15 @@ import {
   BookOpen,
   TrendingUp,
   Settings,
-  CheckCircle2,
-  AlertTriangle,
-  XCircle,
   Loader2,
   Download,
+  RefreshCw,
   Trash2,
   X,
   LogIn,
   LogOut,
   ShieldCheck,
+  Cpu,
 } from 'lucide-react';
 
 // ============================================================================
@@ -40,13 +46,14 @@ const firebaseConfig = {
 
 const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
+const db = getFirestore(app);
 const googleProvider = new GoogleAuthProvider();
 
 // Your live Cloudflare Worker endpoint (holds your hidden GEMINI_API_KEY)
 const DEFAULT_WORKER_URL = 'https://chesshelper-coach.patteri6907.workers.dev';
 
 // ============================================================================
-// CHESS ENGINE & BOARD LOGIC (Self-contained, zero external chess.js errors)
+// CHESS ENGINE, FEN GENERATOR & BOARD LOGIC
 // ============================================================================
 const INITIAL_BOARD = [
   ['r', 'n', 'b', 'q', 'k', 'b', 'n', 'r'],
@@ -96,6 +103,27 @@ function isOwnPiece(p, isWhite) {
   return isWhite ? p === p.toUpperCase() : p === p.toLowerCase();
 }
 
+function boardToFen(board, isWhiteTurn, castlingRights = 'KQkq', moveNum = 1) {
+  const rows = board.map((row) => {
+    let empty = 0;
+    let str = '';
+    for (const cell of row) {
+      if (!cell) {
+        empty++;
+      } else {
+        if (empty > 0) {
+          str += empty;
+          empty = 0;
+        }
+        str += cell;
+      }
+    }
+    if (empty > 0) str += empty;
+    return str;
+  });
+  return `${rows.join('/')} ${isWhiteTurn ? 'w' : 'b'} ${castlingRights || '-'} - 0 ${moveNum}`;
+}
+
 function canPieceReach(board, fromR, fromC, toR, toC, piece, isCapture) {
   const type = piece.toLowerCase();
   const isWhite = isWhitePiece(piece);
@@ -143,7 +171,6 @@ function applySanMove(board, san, isWhiteTurn) {
   const clean = san.replace(/[+#!?]+$/g, '').trim();
   if (!clean) return { board: next, from: null, to: null };
 
-  // Castling
   if (clean === 'O-O' || clean === '0-0') {
     const r = isWhiteTurn ? 7 : 0;
     next[r][6] = next[r][4];
@@ -204,7 +231,6 @@ function applySanMove(board, san, isWhiteTurn) {
   }
 
   if (chosenFrom) {
-    // En passant capture
     if (pieceChar === 'p' && isCapture && !next[dest.r][dest.c]) {
       next[chosenFrom.r][dest.c] = '';
     }
@@ -232,8 +258,6 @@ function evaluateBoardHeuristic(board) {
       const val = PIECE_VALUES[p.toLowerCase()] || 0;
       const isW = isWhitePiece(p);
       score += isW ? val : -val;
-
-      // Slight positional bonus for central control
       if (centerSquares.some(([cr, cc]) => cr === r && cc === c)) {
         score += isW ? 0.25 : -0.25;
       }
@@ -242,7 +266,7 @@ function evaluateBoardHeuristic(board) {
   return Math.round(score * 10) / 10;
 }
 
-function findSuggestedBestMove(board, isWhiteTurn) {
+function findSuggestedBestMoveHeuristic(board, isWhiteTurn) {
   let bestMove = null;
   let bestEval = isWhiteTurn ? -999 : 999;
 
@@ -278,7 +302,7 @@ function findSuggestedBestMove(board, isWhiteTurn) {
   return bestMove;
 }
 
-function parseSinglePgn(rawPgn, index = 0) {
+function parseSinglePgn(rawPgn, index = 0, extraMeta = {}) {
   const headers = {};
   const headerRegex = /\[(\w+)\s+"([^"]*)"\]/g;
   let match;
@@ -297,15 +321,18 @@ function parseSinglePgn(rawPgn, index = 0) {
   const tokens = body.split(/\s+/).filter((t) => t && !['1-0', '0-1', '1/2-1/2', '*'].includes(t));
 
   let board = cloneBoard(INITIAL_BOARD);
+  let castling = 'KQkq';
   const frames = [
     {
       ply: 0,
       san: 'Start',
       turn: 'w',
       board: cloneBoard(board),
+      fen: boardToFen(board, true, castling, 1),
       from: null,
       to: null,
       eval: 0.2,
+      mate: null,
       tag: null,
       bestMove: null,
     },
@@ -315,32 +342,42 @@ function parseSinglePgn(rawPgn, index = 0) {
     const isWhite = idx % 2 === 0;
     const res = applySanMove(board, san, isWhite);
     board = res.board;
+    if (san.startsWith('K') || san.startsWith('O-O')) {
+      castling = isWhite ? castling.replace(/[KQ]/g, '') : castling.replace(/[kq]/g, '');
+    }
     frames.push({
       ply: idx + 1,
       san,
       turn: isWhite ? 'w' : 'b',
       board: cloneBoard(board),
+      fen: boardToFen(board, !isWhite, castling, Math.floor((idx + 1) / 2) + 1),
       from: res.from,
       to: res.to,
       eval: evaluateBoardHeuristic(board),
+      mate: null,
       tag: null,
       bestMove: null,
     });
   });
 
+  const uniqueUrl = extraMeta.url || headers.Link || headers.Site + '-' + headers.Date + '-' + headers.White + '-' + headers.Black + '-' + tokens.slice(0, 6).join('');
+
   return {
-    id: `game-${Date.now()}-${index}-${Math.random().toString(36).slice(2, 6)}`,
+    id: extraMeta.url || `game-${Date.now()}-${index}-${Math.random().toString(36).slice(2, 6)}`,
+    uniqueKey: uniqueUrl,
+    endTime: extraMeta.end_time || 0,
+    timeClass: extraMeta.time_class || headers.TimeControl || '',
     white: headers.White || 'White Player',
     black: headers.Black || 'Black Player',
     whiteElo: headers.WhiteElo || '',
     blackElo: headers.BlackElo || '',
     result: headers.Result || '*',
     date: headers.Date || new Date().toISOString().slice(0, 10).replace(/-/g, '.'),
-    event: headers.Event || 'Casual Game',
-    eco: headers.ECO || '',
+    event: headers.Event || 'Live Chess',
     pgn: rawPgn.trim(),
     frames,
     analyzed: false,
+    engineUsed: null,
     blunders: 0,
     mistakes: 0,
   };
@@ -358,18 +395,79 @@ function parseBulkPgns(text) {
 }
 
 // ============================================================================
-// SAMPLE STARTER GAME SO BOARD IS IMMEDIATELY INTERACTIVE
+// BROWSER STOCKFISH ENGINE RUNNER (Web Worker via CDN Blob)
 // ============================================================================
-const SAMPLE_PGN = `[Event "Live Chess"]
-[Site "Chess.com"]
-[Date "2026.12.01"]
-[White "Okay_tre"]
-[Black "ClubTactician"]
-[Result "0-1"]
-[WhiteElo "1240"]
-[BlackElo "1265"]
+async function createStockfishWorker() {
+  try {
+    const sfUrl = 'https://cdnjs.cloudflare.com/ajax/libs/stockfish.js/10.0.2/stockfish.js';
+    const blob = new Blob([`importScripts('${sfUrl}');`], { type: 'application/javascript' });
+    const worker = new Worker(URL.createObjectURL(blob));
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Stockfish init timeout')), 5000);
+      worker.onmessage = (e) => {
+        if (String(e.data).includes('uciok')) {
+          clearTimeout(timer);
+          resolve();
+        }
+      };
+      worker.onerror = (err) => {
+        clearTimeout(timer);
+        reject(err);
+      };
+      worker.postMessage('uci');
+    });
+    return worker;
+  } catch (err) {
+    console.warn('Stockfish WebAssembly unavailable, falling back to heuristic:', err);
+    return null;
+  }
+}
 
-1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5 4. c3 Nf6 5. d4 exd4 6. cxd4 Bb4+ 7. Nc3 Nxe4 8. O-O Nxc3 9. bxc3 Bxc3 10. Qb3 Bxa1 11. Bxf7+ Kf8 12. Bg5 Ne7 13. Ne5 Bxd4 14. Bg6 d5 15. Qf3+ Bf5 16. Bxf5 Bxe5 17. Be6+ Bf6 18. Bxf6 gxf6 19. Qxf6+ Ke8 20. Qf7# 1-0`;
+function evaluatePositionWithStockfish(worker, fen, isWhiteToMove, depth = 11) {
+  return new Promise((resolve) => {
+    let bestMoveUci = null;
+    let scoreCp = 0;
+    let mateIn = null;
+
+    const timeout = setTimeout(() => {
+      worker.removeEventListener('message', onMsg);
+      resolve({ bestMoveUci, evalWhite: scoreCp / 100, mate: mateIn });
+    }, 2500);
+
+    const onMsg = (e) => {
+      const line = String(e.data);
+      if (line.startsWith('info ') && line.includes(' score ')) {
+        const cpMatch = line.match(/score cp (-?\d+)/);
+        const mateMatch = line.match(/score mate (-?\d+)/);
+        if (cpMatch) {
+          const rawCp = parseInt(cpMatch[1], 10);
+          scoreCp = isWhiteToMove ? rawCp : -rawCp;
+          mateIn = null;
+        } else if (mateMatch) {
+          const rawMate = parseInt(mateMatch[1], 10);
+          mateIn = isWhiteToMove ? rawMate : -rawMate;
+          scoreCp = mateIn > 0 ? 9900 : -9900;
+        }
+      }
+      if (line.startsWith('bestmove ')) {
+        clearTimeout(timeout);
+        worker.removeEventListener('message', onMsg);
+        const parts = line.split(' ');
+        bestMoveUci = parts[1] && parts[1] !== '(none)' ? parts[1] : null;
+        resolve({
+          bestMoveUci,
+          evalWhite: Math.round((scoreCp / 100) * 10) / 10,
+          mate: mateIn,
+        });
+      }
+    };
+
+    worker.addEventListener('message', onMsg);
+    worker.postMessage('ucinewgame');
+    worker.postMessage(`position fen ${fen}`);
+    worker.postMessage(`go depth ${depth}`);
+  });
+}
 
 // ============================================================================
 // MAIN APPLICATION COMPONENT
@@ -380,20 +478,53 @@ export default function App() {
   const [authLoading, setAuthLoading] = useState(true);
   const [authError, setAuthError] = useState('');
 
-  // Games & Board State
-  const [games, setGames] = useState(() => [parseSinglePgn(SAMPLE_PGN, 0)]);
-  const [selectedGameId, setSelectedGameId] = useState(() => games[0]?.id || '');
+  // Saved Chess.com Username & Auto-Sync State
+  const [savedChessComUser, setSavedChessComUser] = useState(
+    () => localStorage.getItem('ch_chesscom_user') || ''
+  );
+  const [usernameInput, setUsernameInput] = useState(
+    () => localStorage.getItem('ch_chesscom_user') || ''
+  );
+  const [syncingGames, setSyncingGames] = useState(false);
+  const [syncProgress, setSyncProgress] = useState('');
+  const [lastSyncedAt, setLastSyncedAt] = useState(
+    () => localStorage.getItem('ch_last_synced') || ''
+  );
+
+  // Games Library (Persisted in localStorage so all downloaded games stay ready)
+  const [games, setGames] = useState(() => {
+    try {
+      const saved = localStorage.getItem('ch_games_library');
+      if (saved) {
+        const rawList = JSON.parse(saved);
+        if (Array.isArray(rawList) && rawList.length > 0) {
+          return rawList.map((item, idx) =>
+            parseSinglePgn(item.pgn, idx, {
+              url: item.uniqueKey,
+              end_time: item.endTime,
+              time_class: item.timeClass,
+            })
+          );
+        }
+      }
+    } catch (e) {
+      console.warn('Could not restore cached library:', e);
+    }
+    return [];
+  });
+
+  const [selectedGameId, setSelectedGameId] = useState('');
   const [currentPly, setCurrentPly] = useState(0);
   const [flipped, setFlipped] = useState(false);
+  const [gameFilter, setGameFilter] = useState('');
+
+  // Stockfish Analysis Progress
+  const [analyzingProgress, setAnalyzingProgress] = useState(null); // { current, total } | null
 
   // Navigation & Modals
-  const [activeTab, setActiveTab] = useState('review'); // 'review' | 'insights'
+  const [activeTab, setActiveTab] = useState('review');
   const [showImportModal, setShowImportModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
-
-  // Chess.com & PGN Import State
-  const [chessComUser, setChessComUser] = useState(() => localStorage.getItem('ch_chesscom_user') || '');
-  const [fetchingChessCom, setFetchingChessCom] = useState(false);
   const [bulkPgnInput, setBulkPgnInput] = useState('');
 
   // Gemini & Worker Configuration
@@ -410,25 +541,27 @@ export default function App() {
   const [longTermReport, setLongTermReport] = useState('');
   const [loadingLongTerm, setLoadingLongTerm] = useState(false);
   const [toast, setToast] = useState('');
+  const initialAutoSyncDone = useRef(false);
 
   const notify = (msg) => {
     setToast(msg);
-    setTimeout(() => setToast(''), 3500);
+    setTimeout(() => setToast(''), 4000);
   };
 
-  // Listen to Firebase Auth session
+  // Persist compact PGN library in localStorage whenever games change
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (currentUser) => {
-      setUser(currentUser);
-      setAuthLoading(false);
-    });
-    return () => unsub();
-  }, []);
-
-  // Persist user preferences locally
-  useEffect(() => {
-    localStorage.setItem('ch_chesscom_user', chessComUser);
-  }, [chessComUser]);
+    try {
+      const compact = games.slice(0, 250).map((g) => ({
+        uniqueKey: g.uniqueKey,
+        endTime: g.endTime,
+        timeClass: g.timeClass,
+        pgn: g.pgn,
+      }));
+      localStorage.setItem('ch_games_library', JSON.stringify(compact));
+    } catch (e) {
+      console.warn('Storage quota reached:', e);
+    }
+  }, [games]);
 
   useEffect(() => {
     localStorage.setItem('ch_worker_url', workerEndpoint);
@@ -438,10 +571,72 @@ export default function App() {
     localStorage.setItem('ch_gemini_key', directGeminiKey);
   }, [directGeminiKey]);
 
+  // Listen to Firebase Auth & Load Saved Profile from Firestore
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (currentUser) => {
+      setUser(currentUser);
+      setAuthLoading(false);
+
+      if (currentUser) {
+        try {
+          const userDocRef = doc(db, 'users', currentUser.uid);
+          const snap = await getDoc(userDocRef);
+          if (snap.exists()) {
+            const data = snap.data();
+            if (data.chessComUsername && !savedChessComUser) {
+              setSavedChessComUser(data.chessComUsername);
+              setUsernameInput(data.chessComUsername);
+              localStorage.setItem('ch_chesscom_user', data.chessComUsername);
+            }
+          }
+        } catch (err) {
+          console.warn('Firestore profile read skipped:', err);
+        }
+      }
+    });
+    return () => unsub();
+  }, []);
+
+  // Auto-sync newer Chess.com games on startup once signed in
+  useEffect(() => {
+    if (user && savedChessComUser && !initialAutoSyncDone.current) {
+      initialAutoSyncDone.current = true;
+      syncAllChessComGames(savedChessComUser, true);
+    }
+  }, [user, savedChessComUser]);
+
+  // Select first game automatically when games load
+  useEffect(() => {
+    if (!selectedGameId && games.length > 0) {
+      setSelectedGameId(games[0].id);
+    }
+  }, [games, selectedGameId]);
+
+  const filteredGames = useMemo(() => {
+    if (!gameFilter.trim()) return games;
+    const q = gameFilter.toLowerCase();
+    return games.filter(
+      (g) =>
+        g.white.toLowerCase().includes(q) ||
+        g.black.toLowerCase().includes(q) ||
+        g.date.includes(q) ||
+        g.result.includes(q)
+    );
+  }, [games, gameFilter]);
+
   const activeGame = useMemo(
-    () => games.find((g) => g.id === selectedGameId) || games[0],
+    () => games.find((g) => g.id === selectedGameId) || games[0] || null,
     [games, selectedGameId]
   );
+
+  // Auto-flip board so user is always at the bottom
+  useEffect(() => {
+    if (activeGame && savedChessComUser) {
+      const isBlack =
+        activeGame.black.toLowerCase() === savedChessComUser.toLowerCase();
+      setFlipped(isBlack);
+    }
+  }, [activeGame?.id, savedChessComUser]);
 
   const currentFrame = useMemo(() => {
     if (!activeGame) return null;
@@ -464,28 +659,227 @@ export default function App() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [activeGame, showImportModal, showSettingsModal]);
 
-  // Sign In / Sign Out Handlers
+  // Sign In / Sign Out
   const handleGoogleSignIn = async () => {
     setAuthError('');
     try {
       await signInWithPopup(auth, googleProvider);
-      notify('Signed in with Google.');
     } catch (err) {
-      console.error(err);
-      setAuthError(err.message || 'Google sign-in failed. Check Authorized Domains in Firebase.');
+      setAuthError(err.message || 'Google sign-in failed.');
     }
   };
 
   const handleSignOut = async () => {
     await signOut(auth);
-    notify('Signed out.');
   };
 
-  // Call Gemini via Authenticated Cloudflare Worker OR Direct API Key
+  // ==========================================================================
+  // FULL CHESS.COM ARCHIVE DOWNLOAD + INCREMENTAL UPDATE
+  // ==========================================================================
+  const syncAllChessComGames = async (targetUsername, isSilentBackground = false) => {
+    const cleanUser = (targetUsername || usernameInput).trim().toLowerCase();
+    if (!cleanUser) {
+      notify('Enter your Chess.com username first.');
+      return;
+    }
+
+    setSyncingGames(true);
+    setSyncProgress('Checking Chess.com archives…');
+
+    try {
+      const archivesRes = await fetch(
+        `https://api.chess.com/pub/player/${cleanUser}/games/archives`
+      );
+      if (!archivesRes.ok) throw new Error(`Chess.com user "${cleanUser}" not found.`);
+
+      const archivesData = await archivesRes.json();
+      const archiveUrls = (archivesData.archives || []).slice().reverse(); // Newest months first
+      if (archiveUrls.length === 0) throw new Error('No games found on Chess.com.');
+
+      // Save username persistently
+      setSavedChessComUser(cleanUser);
+      setUsernameInput(cleanUser);
+      localStorage.setItem('ch_chesscom_user', cleanUser);
+
+      if (user) {
+        setDoc(
+          doc(db, 'users', user.uid),
+          { chessComUsername: cleanUser, updatedAt: new Date().toISOString() },
+          { merge: true }
+        ).catch(() => {});
+      }
+
+      const existingKeys = new Set(games.map((g) => g.uniqueKey));
+      const newlyFetched = [];
+      let hitAlreadySyncedMonth = false;
+
+      // Loop through ALL monthly archives (newest -> oldest), stopping early if we hit already-synced games during incremental updates
+      for (let i = 0; i < archiveUrls.length; i++) {
+        const url = archiveUrls[i];
+        const monthLabel = url.split('/').slice(-2).join('/');
+        setSyncProgress(`Scanning ${monthLabel} (${i + 1}/${archiveUrls.length})…`);
+
+        const monthRes = await fetch(url);
+        if (!monthRes.ok) continue;
+        const monthData = await monthRes.json();
+        const monthGames = (monthData.games || []).slice().reverse();
+
+        let newInThisMonth = 0;
+        for (const g of monthGames) {
+          if (!g.pgn) continue;
+          if (existingKeys.has(g.url)) {
+            if (isSilentBackground && existingKeys.size > 0) {
+              hitAlreadySyncedMonth = true;
+            }
+            continue;
+          }
+          existingKeys.add(g.url);
+          newlyFetched.push(
+            parseSinglePgn(g.pgn, newlyFetched.length, {
+              url: g.url,
+              end_time: g.end_time,
+              time_class: g.time_class,
+            })
+          );
+          newInThisMonth++;
+        }
+
+        // If doing an incremental sync and we caught up to previously downloaded games, stop fetching older months
+        if (hitAlreadySyncedMonth && newInThisMonth === 0) {
+          break;
+        }
+      }
+
+      const nowStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      setLastSyncedAt(nowStr);
+      localStorage.setItem('ch_last_synced', nowStr);
+
+      if (newlyFetched.length > 0) {
+        setGames((prev) => {
+          const combined = [...newlyFetched, ...prev];
+          combined.sort((a, b) => (b.endTime || 0) - (a.endTime || 0));
+          return combined;
+        });
+        if (!selectedGameId) {
+          setSelectedGameId(newlyFetched[0].id);
+        }
+        notify(`Downloaded ${newlyFetched.length} new game(s) for ${cleanUser}!`);
+      } else if (!isSilentBackground) {
+        notify(`Library is already up to date (${games.length} games).`);
+      }
+
+      setShowImportModal(false);
+    } catch (err) {
+      if (!isSilentBackground) {
+        notify(err.message || 'Failed to sync Chess.com games.');
+      }
+    } finally {
+      setSyncingGames(false);
+      setSyncProgress('');
+    }
+  };
+
+  // ==========================================================================
+  // STOCKFISH REAL ENGINE ANALYSIS (Move-by-Move + Best Move Arrows)
+  // ==========================================================================
+  const analyzeActiveGameWithStockfish = async () => {
+    if (!activeGame || analyzingProgress) return;
+    const totalFrames = activeGame.frames.length;
+    setAnalyzingProgress({ current: 0, total: totalFrames - 1 });
+
+    const sfWorker = await createStockfishWorker();
+    const updatedFrames = [...activeGame.frames];
+    let blunders = 0;
+    let mistakes = 0;
+
+    try {
+      // First pass: evaluate positions with Stockfish (or heuristic fallback)
+      for (let idx = 0; idx < totalFrames; idx++) {
+        const frame = updatedFrames[idx];
+        const isWhiteToMove = idx % 2 === 0;
+
+        if (sfWorker) {
+          const res = await evaluatePositionWithStockfish(sfWorker, frame.fen, isWhiteToMove, 10);
+          frame.eval = res.evalWhite;
+          frame.mate = res.mate;
+          if (res.bestMoveUci && res.bestMoveUci.length >= 4) {
+            frame.engineBestUci = res.bestMoveUci;
+          }
+        }
+        if (idx > 0) {
+          setAnalyzingProgress({ current: idx, total: totalFrames - 1 });
+        }
+      }
+
+      // Second pass: compare each move against the position before it
+      for (let idx = 1; idx < totalFrames; idx++) {
+        const prevFrame = updatedFrames[idx - 1];
+        const currFrame = updatedFrames[idx];
+        const isWhiteMove = currFrame.turn === 'w';
+
+        const evalDelta = isWhiteMove
+          ? currFrame.eval - prevFrame.eval
+          : prevFrame.eval - currFrame.eval;
+
+        let tag = 'good';
+        if (evalDelta <= -2.2) {
+          tag = 'blunder';
+          blunders++;
+        } else if (evalDelta <= -1.0) {
+          tag = 'mistake';
+          mistakes++;
+        } else if (evalDelta >= 0.7) {
+          tag = 'great';
+        }
+
+        let bestMove = null;
+        if (tag === 'blunder' || tag === 'mistake') {
+          if (prevFrame.engineBestUci) {
+            const from = prevFrame.engineBestUci.slice(0, 2);
+            const to = prevFrame.engineBestUci.slice(2, 4);
+            bestMove = {
+              from,
+              to,
+              san: `${from}→${to}`,
+            };
+          } else {
+            bestMove = findSuggestedBestMoveHeuristic(prevFrame.board, isWhiteMove);
+          }
+        }
+
+        updatedFrames[idx] = { ...currFrame, tag, bestMove };
+      }
+
+      setGames((prev) =>
+        prev.map((g) =>
+          g.id === activeGame.id
+            ? {
+                ...g,
+                frames: updatedFrames,
+                analyzed: true,
+                engineUsed: sfWorker ? 'Stockfish 10 WASM' : 'Tactical Heuristic',
+                blunders,
+                mistakes,
+              }
+            : g
+        )
+      );
+
+      notify(
+        `${sfWorker ? 'Stockfish' : 'Engine'} scan finished: ${blunders} blunder(s), ${mistakes} mistake(s).`
+      );
+    } finally {
+      if (sfWorker) sfWorker.terminate();
+      setAnalyzingProgress(null);
+    }
+  };
+
+  // ==========================================================================
+  // GEMINI COACH CALLER (Authenticated Cloudflare Worker + Direct Fallback)
+  // ==========================================================================
   const callCoachAI = async (prompt) => {
-    // 1. Prefer Authenticated Cloudflare Worker if URL is set
     if (workerEndpoint.trim()) {
-      const idToken = user ? await user.getIdToken() : '';
+      const idToken = user ? await user.getIdToken(true) : '';
       const res = await fetch(workerEndpoint.trim(), {
         method: 'POST',
         headers: {
@@ -502,7 +896,6 @@ export default function App() {
       return data.reply;
     }
 
-    // 2. Fallback to Direct Gemini API Key in browser localStorage
     if (directGeminiKey.trim()) {
       const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${directGeminiKey.trim()}`;
       const res = await fetch(apiUrl, {
@@ -529,102 +922,6 @@ export default function App() {
     throw new Error('No Cloudflare Worker URL or Gemini API Key configured.');
   };
 
-  // Fetch Recent Games from Chess.com Public API
-  const handleFetchChessCom = async () => {
-    const username = chessComUser.trim().toLowerCase();
-    if (!username) {
-      notify('Enter a Chess.com username first.');
-      return;
-    }
-    setFetchingChessCom(true);
-    try {
-      const archivesRes = await fetch(`https://api.chess.com/pub/player/${username}/games/archives`);
-      if (!archivesRes.ok) throw new Error('Chess.com user not found.');
-      const archivesData = await archivesRes.json();
-      const archives = archivesData.archives || [];
-      if (archives.length === 0) throw new Error('No public games found for this user.');
-
-      const latestArchiveUrl = archives[archives.length - 1];
-      const gamesRes = await fetch(latestArchiveUrl);
-      const gamesData = await gamesRes.json();
-      const rawGames = (gamesData.games || []).slice(-12).reverse();
-
-      const parsed = rawGames
-        .filter((g) => g.pgn)
-        .map((g, idx) => parseSinglePgn(g.pgn, idx));
-
-      if (parsed.length === 0) throw new Error('No PGN data found in recent games.');
-
-      setGames((prev) => [...parsed, ...prev]);
-      setSelectedGameId(parsed[0].id);
-      setCurrentPly(0);
-      setMoveExplanation('');
-      setShowImportModal(false);
-      notify(`Imported ${parsed.length} recent games for ${username}!`);
-    } catch (err) {
-      notify(err.message || 'Failed to fetch from Chess.com');
-    } finally {
-      setFetchingChessCom(false);
-    }
-  };
-
-  // Import Pasted PGNs
-  const handleBulkPgnImport = () => {
-    if (!bulkPgnInput.trim()) return;
-    const parsed = parseBulkPgns(bulkPgnInput);
-    setGames((prev) => [...parsed, ...prev]);
-    setSelectedGameId(parsed[0].id);
-    setCurrentPly(0);
-    setBulkPgnInput('');
-    setMoveExplanation('');
-    setShowImportModal(false);
-    notify(`Added ${parsed.length} game(s) to your library.`);
-  };
-
-  // Run Move-by-Move Tactical & Best-Move Scan on Active Game
-  const analyzeActiveGame = () => {
-    if (!activeGame) return;
-    let blunders = 0;
-    let mistakes = 0;
-
-    const updatedFrames = activeGame.frames.map((frame, idx) => {
-      if (idx === 0) return frame;
-      const prevFrame = activeGame.frames[idx - 1];
-      const isWhiteMove = frame.turn === 'w';
-      const evalDelta = isWhiteMove
-        ? frame.eval - prevFrame.eval
-        : prevFrame.eval - frame.eval;
-
-      let tag = 'good';
-      if (evalDelta <= -2.5) {
-        tag = 'blunder';
-        blunders++;
-      } else if (evalDelta <= -1.2) {
-        tag = 'mistake';
-        mistakes++;
-      } else if (evalDelta >= 0.8) {
-        tag = 'great';
-      }
-
-      const bestMove =
-        tag === 'blunder' || tag === 'mistake'
-          ? findSuggestedBestMove(prevFrame.board, isWhiteMove)
-          : null;
-
-      return { ...frame, tag, bestMove };
-    });
-
-    setGames((prev) =>
-      prev.map((g) =>
-        g.id === activeGame.id
-          ? { ...g, frames: updatedFrames, analyzed: true, blunders, mistakes }
-          : g
-      )
-    );
-    notify(`Scan complete: ${blunders} blunder(s), ${mistakes} mistake(s) flagged.`);
-  };
-
-  // Ask Gemini to Explain the Current Position & Best Move
   const handleExplainCurrentMove = async () => {
     if (!activeGame || !currentFrame) return;
     setLoadingMoveExplain(true);
@@ -636,13 +933,19 @@ export default function App() {
         .join(' ');
 
       const bestHint = currentFrame.bestMove
-        ? `The engine suggests ${currentFrame.bestMove.san} (from ${currentFrame.bestMove.from} to ${currentFrame.bestMove.to}) instead.`
+        ? `Stockfish recommends ${currentFrame.bestMove.san} instead.`
         : '';
+
+      const evalDisplay =
+        currentFrame.mate !== null
+          ? `Mate in ${Math.abs(currentFrame.mate)}`
+          : `${currentFrame.eval > 0 ? '+' : ''}${currentFrame.eval}`;
 
       const prompt = `Analyze this chess position for a visual learner:
 - White: ${activeGame.white} (${activeGame.whiteElo || '?'}) vs Black: ${activeGame.black} (${activeGame.blackElo || '?'})
+- FEN: ${currentFrame.fen}
 - Moves played up to this point: ${moveHistory || 'Starting position'}
-- Last move played: ${currentFrame.san} (Eval: ${currentFrame.eval > 0 ? '+' : ''}${currentFrame.eval})
+- Last move played: ${currentFrame.san} (Stockfish Eval: ${evalDisplay})
 - ${bestHint}
 
 Please explain in 3–4 crisp bullet points:
@@ -659,29 +962,29 @@ Please explain in 3–4 crisp bullet points:
     }
   };
 
-  // Scan All Imported Games for Long-Term Patterns
   const handleGenerateLongTermInsights = async () => {
     if (games.length === 0) return;
     setLoadingLongTerm(true);
     setLongTermReport('');
     try {
+      const sampleCount = Math.min(games.length, 30);
       const summaries = games
-        .slice(0, 15)
+        .slice(0, sampleCount)
         .map((g, i) => {
           const openingMoves = g.frames
-            .slice(1, 13)
+            .slice(1, 15)
             .map((f) => f.san)
             .join(' ');
-          return `Game ${i + 1}: ${g.white} vs ${g.black} | Result: ${g.result} | Opening: ${openingMoves}`;
+          return `Game ${i + 1} (${g.date}, ${g.timeClass}): ${g.white} vs ${g.black} | Result: ${g.result} | Opening: ${openingMoves}`;
         })
         .join('\n');
 
-      const prompt = `You are reviewing a batch of ${Math.min(games.length, 15)} games for player "${chessComUser || activeGame?.white || 'the student'}".
+      const prompt = `You are reviewing the ${sampleCount} most recent games (out of ${games.length} total downloaded) for player "${savedChessComUser || activeGame?.white || 'the student'}".
 Here are the game summaries and opening sequences:
 ${summaries}
 
 Provide a structured, honest long-term coaching report with:
-1. **Opening Repertoire & Early Tendencies** (what structures they reach and where trouble starts)
+1. **Opening Repertoire & Early Tendencies** (what structures they reach as White vs Black and where trouble starts)
 2. **Recurring Tactical & Positional Blind Spots** (concrete patterns across these games)
 3. **3-Step Focused Training Plan** (actionable habits to practice this week)`;
 
@@ -694,9 +997,20 @@ Provide a structured, honest long-term coaching report with:
     }
   };
 
-  // ============================================================================
-  // GATEKEEPER: REQUIRE GOOGLE SIGN-IN SO ONLY YOU CAN USE YOUR GEMINI WORKER
-  // ============================================================================
+  const handleBulkPgnImport = () => {
+    if (!bulkPgnInput.trim()) return;
+    const parsed = parseBulkPgns(bulkPgnInput);
+    setGames((prev) => [...parsed, ...prev]);
+    setSelectedGameId(parsed[0].id);
+    setCurrentPly(0);
+    setBulkPgnInput('');
+    setShowImportModal(false);
+    notify(`Added ${parsed.length} game(s) to your library.`);
+  };
+
+  // ==========================================================================
+  // GATEKEEPER: GOOGLE SIGN-IN LOCK SCREEN
+  // ==========================================================================
   if (authLoading) {
     return (
       <div className="min-h-screen bg-[#F5F2EB] flex items-center justify-center text-[#1F1E1B]">
@@ -722,7 +1036,7 @@ Provide a structured, honest long-term coaching report with:
             ChessHelper
           </h1>
           <p className="text-sm text-[#5C584F] leading-relaxed mb-6">
-            Sign in with your authorized Google account to access your Chess.com game library, move-by-move visual analysis, and private Gemini coach.
+            Sign in with your authorized Google account to sync your Chess.com archive, run Stockfish move-by-move analysis, and unlock your private Gemini coach.
           </p>
 
           {authError && (
@@ -738,18 +1052,14 @@ Provide a structured, honest long-term coaching report with:
             <LogIn className="w-4 h-4" />
             <span>Sign in with Google</span>
           </button>
-
-          <p className="mt-4 text-[11px] text-[#7A756B] text-center">
-            Protected by Firebase Authentication &amp; Cloudflare Worker Email Whitelist
-          </p>
         </div>
       </div>
     );
   }
 
-  // ============================================================================
+  // ==========================================================================
   // BOARD COORDINATE & SVG ARROW HELPERS
-  // ============================================================================
+  // ==========================================================================
   const ranks = flipped ? [7, 6, 5, 4, 3, 2, 1, 0] : [0, 1, 2, 3, 4, 5, 6, 7];
   const files = flipped ? [7, 6, 5, 4, 3, 2, 1, 0] : [0, 1, 2, 3, 4, 5, 6, 7];
 
@@ -769,7 +1079,6 @@ Provide a structured, honest long-term coaching report with:
 
   return (
     <div className="min-h-screen bg-[#F5F2EB] text-[#1F1E1B] flex flex-col">
-      {/* Toast Notification */}
       {toast && (
         <div className="fixed bottom-5 right-5 z-50 bg-[#2C3E2D] text-[#FAF8F4] text-xs font-medium px-4 py-2.5 rounded-xl shadow-lg">
           {toast}
@@ -786,15 +1095,16 @@ Provide a structured, honest long-term coaching report with:
               ChessHelper
             </h1>
             <p className="text-[11px] text-[#6B675E]">
-              Visual Game Review &amp; Long-Term Coaching
+              {savedChessComUser
+                ? `Synced: ${savedChessComUser} (${games.length} games)${lastSyncedAt ? ` · ${lastSyncedAt}` : ''}`
+                : 'Attach your Chess.com username to sync all games'}
             </p>
           </div>
 
-          {/* Primary View Switcher */}
           <nav className="flex items-center bg-[#EFECE4] p-1 rounded-xl border border-[#DFD8C8]">
             <button
               onClick={() => setActiveTab('review')}
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
                 activeTab === 'review'
                   ? 'bg-[#FAF8F4] text-[#2C3E2D] shadow-xs'
                   : 'text-[#6B675E] hover:text-[#1F1E1B]'
@@ -805,7 +1115,7 @@ Provide a structured, honest long-term coaching report with:
             </button>
             <button
               onClick={() => setActiveTab('insights')}
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
                 activeTab === 'insights'
                   ? 'bg-[#FAF8F4] text-[#2C3E2D] shadow-xs'
                   : 'text-[#6B675E] hover:text-[#1F1E1B]'
@@ -817,14 +1127,25 @@ Provide a structured, honest long-term coaching report with:
           </nav>
         </div>
 
-        {/* Right Controls */}
+        {/* Right Controls: One-Click Sync + Account Setup */}
         <div className="flex items-center gap-2">
+          {savedChessComUser ? (
+            <button
+              onClick={() => syncAllChessComGames(savedChessComUser, false)}
+              disabled={syncingGames}
+              className="flex items-center gap-1.5 bg-[#2C3E2D] hover:bg-[#223123] disabled:opacity-60 text-[#FAF8F4] px-3.5 py-2 rounded-xl text-xs font-semibold transition cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${syncingGames ? 'animate-spin' : ''}`} />
+              <span>{syncingGames ? syncProgress || 'Syncing…' : 'Sync New Games'}</span>
+            </button>
+          ) : null}
+
           <button
             onClick={() => setShowImportModal(true)}
-            className="flex items-center gap-1.5 bg-[#2C3E2D] hover:bg-[#223123] text-[#FAF8F4] px-3.5 py-2 rounded-xl text-xs font-semibold transition cursor-pointer"
+            className="flex items-center gap-1.5 bg-[#EFECE4] hover:bg-[#E4DFD3] text-[#1F1E1B] border border-[#D8D1C3] px-3 py-2 rounded-xl text-xs font-semibold transition cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" />
-            <span>Import Games</span>
+            <span>{savedChessComUser ? 'Chess.com / PGN' : 'Connect Chess.com'}</span>
           </button>
 
           <button
@@ -832,7 +1153,7 @@ Provide a structured, honest long-term coaching report with:
             className="flex items-center gap-1.5 bg-[#EFECE4] hover:bg-[#E4DFD3] text-[#1F1E1B] border border-[#D8D1C3] px-3 py-2 rounded-xl text-xs font-medium transition cursor-pointer"
           >
             <Settings className="w-3.5 h-3.5" />
-            <span>API &amp; Worker</span>
+            <span>Worker</span>
           </button>
 
           <button
@@ -841,40 +1162,81 @@ Provide a structured, honest long-term coaching report with:
             className="flex items-center gap-1.5 bg-[#FAF8F4] hover:bg-[#EFECE4] text-[#6B675E] border border-[#D8D1C3] px-3 py-2 rounded-xl text-xs font-medium transition cursor-pointer"
           >
             <LogOut className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">{user.email?.split('@')[0]}</span>
           </button>
         </div>
       </header>
 
       {/* ==================================================================== */}
-      {/* VIEW 1: MOVE-BY-MOVE BOARD & COACH                                   */}
+      {/* ONBOARDING BANNER IF NO USERNAME ATTACHED YET                        */}
       {/* ==================================================================== */}
-      {activeTab === 'review' ? (
-        <main className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 grid grid-cols-1 lg:grid-cols-12 gap-6">
-          {/* LEFT COLUMN: CHOOSABLE GAMES LIBRARY (3 cols) */}
-          <aside className="lg:col-span-3 bg-[#FAF8F4] border border-[#D8D1C3] rounded-2xl p-4 flex flex-col max-h-[82vh]">
-            <div className="flex items-center justify-between mb-3">
-              <h2 className="font-serif font-bold text-sm text-[#1F1E1B]">
-                Games Library ({games.length})
-              </h2>
-              {games.length > 1 && (
-                <button
-                  onClick={() => {
-                    const first = games[0];
-                    setGames([first]);
-                    setSelectedGameId(first.id);
-                    setCurrentPly(0);
-                  }}
-                  className="text-[11px] text-[#7A756B] hover:text-[#8A2C22] flex items-center gap-1"
-                  title="Clear extra games"
-                >
-                  <Trash2 className="w-3 h-3" />
-                </button>
+      {games.length === 0 && (
+        <div className="max-w-xl mx-auto my-12 bg-[#FAF8F4] border border-[#D8D1C3] rounded-2xl p-8 text-center shadow-xs">
+          <h2 className="font-serif text-2xl font-bold text-[#1F1E1B] mb-2">
+            Connect Your Chess.com Account
+          </h2>
+          <p className="text-xs text-[#5C584F] leading-relaxed mb-5">
+            Enter your Chess.com username once to download your full game history. After that, ChessHelper automatically checks for newer games every time you open it.
+          </p>
+          <div className="flex gap-2 max-w-md mx-auto">
+            <input
+              type="text"
+              value={usernameInput}
+              onChange={(e) => setUsernameInput(e.target.value)}
+              onKeyDown={(e) => e.key === 'Enter' && syncAllChessComGames(usernameInput, false)}
+              placeholder="Your Chess.com username"
+              className="flex-1 bg-[#F5F2EB] border border-[#D8D1C3] rounded-xl px-3.5 py-2.5 text-xs text-[#1F1E1B]"
+            />
+            <button
+              onClick={() => syncAllChessComGames(usernameInput, false)}
+              disabled={syncingGames}
+              className="bg-[#2C3E2D] hover:bg-[#223123] disabled:opacity-50 text-[#FAF8F4] px-5 py-2.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+            >
+              {syncingGames ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Download className="w-4 h-4" />
               )}
+              <span>{syncingGames ? 'Downloading…' : 'Download All'}</span>
+            </button>
+          </div>
+          {syncProgress && (
+            <p className="mt-3 text-[11px] font-mono text-[#2C3E2D]">{syncProgress}</p>
+          )}
+        </div>
+      )}
+
+      {/* ==================================================================== */}
+      {/* VIEW 1: MOVE-BY-MOVE BOARD & STOCKFISH + GEMINI COACH                */}
+      {/* ==================================================================== */}
+      {games.length > 0 && activeTab === 'review' && (
+        <main className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 grid grid-cols-1 lg:grid-cols-12 gap-6">
+          {/* LEFT COLUMN: FULL DOWNLOADED GAMES LIBRARY (3 cols) */}
+          <aside className="lg:col-span-3 bg-[#FAF8F4] border border-[#D8D1C3] rounded-2xl p-4 flex flex-col max-h-[82vh]">
+            <div className="flex items-center justify-between mb-2">
+              <h2 className="font-serif font-bold text-sm text-[#1F1E1B]">
+                All Games ({games.length})
+              </h2>
+              <button
+                onClick={() => syncAllChessComGames(savedChessComUser, false)}
+                disabled={syncingGames}
+                className="text-[11px] text-[#2C3E2D] hover:underline flex items-center gap-1 cursor-pointer"
+                title="Check for newer games"
+              >
+                <RefreshCw className={`w-3 h-3 ${syncingGames ? 'animate-spin' : ''}`} />
+                <span>Update</span>
+              </button>
             </div>
 
+            <input
+              type="text"
+              value={gameFilter}
+              onChange={(e) => setGameFilter(e.target.value)}
+              placeholder="Filter opponent, date, 1-0…"
+              className="w-full mb-2.5 bg-[#F5F2EB] border border-[#DFD8C8] rounded-lg px-2.5 py-1.5 text-xs text-[#1F1E1B]"
+            />
+
             <div className="space-y-2 overflow-y-auto pr-1 flex-1">
-              {games.map((g) => {
+              {filteredGames.map((g) => {
                 const isSelected = g.id === activeGame?.id;
                 return (
                   <button
@@ -906,7 +1268,7 @@ Provide a structured, honest long-term coaching report with:
                           {g.blunders}B · {g.mistakes}M
                         </span>
                       ) : (
-                        <span>{Math.floor((g.frames.length - 1) / 2)} moves</span>
+                        <span>{Math.floor((g.frames.length - 1) / 2)}m</span>
                       )}
                     </div>
                   </button>
@@ -915,9 +1277,8 @@ Provide a structured, honest long-term coaching report with:
             </div>
           </aside>
 
-          {/* CENTER COLUMN: INTERACTIVE CHESSBOARD & CONTROLS (5 cols) */}
+          {/* CENTER COLUMN: INTERACTIVE CHESSBOARD & STOCKFISH CONTROLS (5 cols) */}
           <section className="lg:col-span-5 flex flex-col items-center">
-            {/* Top Player Banner */}
             <div className="w-full max-w-[460px] flex items-center justify-between px-2 py-1.5 text-xs font-semibold text-[#1F1E1B]">
               <span>
                 {flipped ? activeGame?.white : activeGame?.black}{' '}
@@ -926,7 +1287,9 @@ Provide a structured, honest long-term coaching report with:
                 </span>
               </span>
               <span className="font-mono text-xs px-2 py-0.5 rounded bg-[#FAF8F4] border border-[#D8D1C3]">
-                Eval: {currentFrame?.eval > 0 ? `+${currentFrame.eval}` : currentFrame?.eval}
+                {currentFrame?.mate !== null
+                  ? `M${Math.abs(currentFrame.mate)}`
+                  : `Eval: ${currentFrame?.eval > 0 ? `+${currentFrame.eval}` : currentFrame?.eval}`}
               </span>
             </div>
 
@@ -975,7 +1338,9 @@ Provide a structured, honest long-term coaching report with:
                         {piece && (
                           <span
                             className={`relative z-10 text-4xl sm:text-[44px] leading-none drop-shadow-xs ${
-                              isWhitePiece(piece) ? 'text-white [text-shadow:0_1px_2px_rgba(0,0,0,0.75)]' : 'text-[#1C1B18]'
+                              isWhitePiece(piece)
+                                ? 'text-white [text-shadow:0_1px_2px_rgba(0,0,0,0.75)]'
+                                : 'text-[#1C1B18]'
                             }`}
                           >
                             {PIECE_UNICODE[piece]}
@@ -987,7 +1352,7 @@ Provide a structured, honest long-term coaching report with:
                 )}
               </div>
 
-              {/* SVG Overlay for Suggested Best-Move Arrow */}
+              {/* SVG Overlay for Stockfish Best-Move Arrow */}
               {bestArrowStart && bestArrowEnd && (
                 <svg
                   viewBox="0 0 100 100"
@@ -1002,7 +1367,7 @@ Provide a structured, honest long-term coaching report with:
                       refY="2"
                       orient="auto"
                     >
-                      <polygon points="0 0, 4 2, 0 4" fill="#1B5E20" opacity="0.9" />
+                      <polygon points="0 0, 4 2, 0 4" fill="#1B5E20" opacity="0.92" />
                     </marker>
                   </defs>
                   <line
@@ -1011,15 +1376,14 @@ Provide a structured, honest long-term coaching report with:
                     x2={bestArrowEnd.x}
                     y2={bestArrowEnd.y}
                     stroke="#1B5E20"
-                    strokeWidth="1.8"
-                    strokeOpacity="0.88"
+                    strokeWidth="1.9"
+                    strokeOpacity="0.9"
                     markerEnd="url(#bestArrowHead)"
                   />
                 </svg>
               )}
             </div>
 
-            {/* Bottom Player Banner */}
             <div className="w-full max-w-[460px] flex items-center justify-between px-2 py-1.5 text-xs font-semibold text-[#1F1E1B]">
               <span>
                 {flipped ? activeGame?.black : activeGame?.white}{' '}
@@ -1035,7 +1399,7 @@ Provide a structured, honest long-term coaching report with:
               </button>
             </div>
 
-            {/* Playback & Analysis Toolbar */}
+            {/* Playback & Stockfish Scan Toolbar */}
             <div className="w-full max-w-[460px] mt-2 bg-[#FAF8F4] border border-[#D8D1C3] rounded-xl p-2.5 flex items-center justify-between gap-2">
               <div className="flex items-center gap-1">
                 <button
@@ -1048,7 +1412,7 @@ Provide a structured, honest long-term coaching report with:
                 <button
                   onClick={() => setCurrentPly((p) => Math.max(0, p - 1))}
                   className="p-2 rounded-lg hover:bg-[#EFECE4] text-[#1F1E1B]"
-                  title="Previous move (Left Arrow)"
+                  title="Previous move"
                 >
                   <ChevronLeft className="w-4 h-4" />
                 </button>
@@ -1062,7 +1426,7 @@ Provide a structured, honest long-term coaching report with:
                     )
                   }
                   className="p-2 rounded-lg hover:bg-[#EFECE4] text-[#1F1E1B]"
-                  title="Next move (Right Arrow)"
+                  title="Next move"
                 >
                   <ChevronRight className="w-4 h-4" />
                 </button>
@@ -1076,21 +1440,34 @@ Provide a structured, honest long-term coaching report with:
               </div>
 
               <button
-                onClick={analyzeActiveGame}
-                className="bg-[#2C3E2D] hover:bg-[#223123] text-[#FAF8F4] text-xs font-semibold px-3.5 py-2 rounded-lg transition cursor-pointer"
+                onClick={analyzeActiveGameWithStockfish}
+                disabled={!!analyzingProgress}
+                className="bg-[#2C3E2D] hover:bg-[#223123] disabled:opacity-60 text-[#FAF8F4] text-xs font-semibold px-3.5 py-2 rounded-lg flex items-center gap-1.5 transition cursor-pointer"
               >
-                Analyze Moves
+                <Cpu className={`w-3.5 h-3.5 ${analyzingProgress ? 'animate-spin' : ''}`} />
+                <span>
+                  {analyzingProgress
+                    ? `Stockfish ${analyzingProgress.current}/${analyzingProgress.total}`
+                    : 'Stockfish Scan'}
+                </span>
               </button>
             </div>
           </section>
 
-          {/* RIGHT COLUMN: MOVE LIST & GEMINI VISUAL COACH (4 cols) */}
+          {/* RIGHT COLUMN: MOVE SHEET & GEMINI VISUAL COACH (4 cols) */}
           <section className="lg:col-span-4 flex flex-col gap-4 max-h-[82vh]">
-            {/* Move Sheet */}
             <div className="bg-[#FAF8F4] border border-[#D8D1C3] rounded-2xl p-4 flex-1 overflow-y-auto min-h-[200px]">
-              <h3 className="font-serif font-bold text-sm text-[#1F1E1B] mb-2.5">
-                Move Sheet
-              </h3>
+              <div className="flex items-center justify-between mb-2.5">
+                <h3 className="font-serif font-bold text-sm text-[#1F1E1B]">
+                  Move Sheet
+                </h3>
+                {activeGame?.engineUsed && (
+                  <span className="text-[10px] font-mono text-[#2C3E2D] bg-[#EBF3EB] px-2 py-0.5 rounded">
+                    {activeGame.engineUsed}
+                  </span>
+                )}
+              </div>
+
               <div className="grid grid-cols-2 gap-1 font-mono text-xs">
                 {activeGame?.frames.slice(1).map((frame, idx) => {
                   const moveNum = Math.floor(idx / 2) + 1;
@@ -1118,17 +1495,17 @@ Provide a structured, honest long-term coaching report with:
                       </span>
 
                       {frame.tag === 'blunder' && (
-                        <span className="text-[10px] px-1.5 py-0.2 rounded bg-[#C62828] text-white">
+                        <span className="text-[10px] px-1.5 rounded bg-[#C62828] text-white">
                           ??
                         </span>
                       )}
                       {frame.tag === 'mistake' && (
-                        <span className="text-[10px] px-1.5 py-0.2 rounded bg-[#EF6C00] text-white">
+                        <span className="text-[10px] px-1.5 rounded bg-[#EF6C00] text-white">
                           ?
                         </span>
                       )}
                       {frame.tag === 'great' && (
-                        <span className="text-[10px] px-1.5 py-0.2 rounded bg-[#2E7D32] text-white">
+                        <span className="text-[10px] px-1.5 rounded bg-[#2E7D32] text-white">
                           !
                         </span>
                       )}
@@ -1163,22 +1540,24 @@ Provide a structured, honest long-term coaching report with:
 
               {currentFrame?.bestMove && (
                 <div className="p-2.5 rounded-xl bg-[#EBF3EB] border border-[#C3D9C4] text-xs text-[#1E3A20]">
-                  <strong>Suggested Best Move:</strong>{' '}
-                  <span className="font-mono font-bold">{currentFrame.bestMove.san}</span> (shown by the green arrow on the board)
+                  <strong>Stockfish Best Move:</strong>{' '}
+                  <span className="font-mono font-bold">{currentFrame.bestMove.san}</span> (green arrow on board)
                 </div>
               )}
 
               <div className="text-xs text-[#2C2A25] leading-relaxed whitespace-pre-wrap max-h-56 overflow-y-auto bg-[#F5F2EB] p-3 rounded-xl border border-[#E5DFD2]">
                 {moveExplanation ||
-                  'Step to any move on the board and click "Explain Position" to get a visual breakdown from your Gemini coach.'}
+                  'Run "Stockfish Scan" to flag blunders and draw best-move arrows, or click "Explain Position" on any move for Gemini coaching.'}
               </div>
             </div>
           </section>
         </main>
-      ) : (
-        /* ================================================================== */
-        /* VIEW 2: LONG-TERM MULTI-GAME INSIGHTS                              */
-        /* ================================================================== */
+      )}
+
+      {/* ==================================================================== */}
+      {/* VIEW 2: LONG-TERM MULTI-GAME INSIGHTS                              */}
+      {/* ==================================================================== */}
+      {games.length > 0 && activeTab === 'insights' && (
         <main className="flex-1 max-w-4xl w-full mx-auto p-6">
           <div className="bg-[#FAF8F4] border border-[#D8D1C3] rounded-2xl p-6 sm:p-8 shadow-xs">
             <div className="flex flex-wrap items-center justify-between gap-4 pb-5 border-b border-[#E5DFD2]">
@@ -1187,7 +1566,8 @@ Provide a structured, honest long-term coaching report with:
                   Long-Term Pattern Scan
                 </h2>
                 <p className="text-xs text-[#5C584F] mt-1">
-                  Scans all {games.length} game(s) in your library to spot recurring opening habits, tactical blind spots, and training priorities.
+                  Scans your downloaded library ({games.length} total games for{' '}
+                  <strong>{savedChessComUser || 'your account'}</strong>) to spot recurring opening habits and tactical blind spots.
                 </p>
               </div>
 
@@ -1199,7 +1579,7 @@ Provide a structured, honest long-term coaching report with:
                 {loadingLongTerm ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>Scanning {games.length} Games…</span>
+                    <span>Scanning Games…</span>
                   </>
                 ) : (
                   <>
@@ -1212,21 +1592,21 @@ Provide a structured, honest long-term coaching report with:
 
             <div className="mt-6 text-sm text-[#1F1E1B] leading-relaxed whitespace-pre-wrap bg-[#F5F2EB] p-5 rounded-xl border border-[#E5DFD2] min-h-[260px]">
               {longTermReport ||
-                'Import your recent games via Chess.com username or bulk PGN paste, then click "Run Long-Term Scan" to generate your personalized multi-game report.'}
+                'Click "Run Long-Term Scan" to have Gemini analyze your downloaded Chess.com games for recurring opening tendencies and tactical blind spots.'}
             </div>
           </div>
         </main>
       )}
 
       {/* ==================================================================== */}
-      {/* MODAL 1: IMPORT GAMES (CHESS.COM USERNAME + BULK PGN)                */}
+      {/* MODAL 1: ATTACH CHESS.COM USERNAME (FULL ARCHIVE SYNC) & BULK PGN    */}
       {/* ==================================================================== */}
       {showImportModal && (
         <div className="fixed inset-0 bg-black/50 flex items-center justify-center p-4 z-50">
           <div className="bg-[#FAF8F4] border border-[#D8D1C3] rounded-2xl max-w-lg w-full p-6 shadow-xl">
             <div className="flex items-center justify-between mb-4">
               <h3 className="font-serif text-lg font-bold text-[#1F1E1B]">
-                Import Games
+                Chess.com Auto-Sync &amp; PGNs
               </h3>
               <button
                 onClick={() => setShowImportModal(false)}
@@ -1236,53 +1616,75 @@ Provide a structured, honest long-term coaching report with:
               </button>
             </div>
 
-            {/* Chess.com Public API Fetcher */}
+            {/* Chess.com Full Archive Sync */}
             <div className="mb-5 pb-5 border-b border-[#E5DFD2]">
-              <label className="block text-xs font-bold text-[#1F1E1B] mb-1.5">
-                Fetch Recent Games from Chess.com
+              <label className="block text-xs font-bold text-[#1F1E1B] mb-1">
+                Attached Chess.com Username (Downloads Full History &amp; Auto-Updates)
               </label>
+              <p className="text-[11px] text-[#6B675E] mb-2.5">
+                Once attached, all your past games are saved locally and newer games are fetched automatically whenever you open the app.
+              </p>
               <div className="flex gap-2">
                 <input
                   type="text"
-                  value={chessComUser}
-                  onChange={(e) => setChessComUser(e.target.value)}
-                  placeholder="Enter Chess.com username (e.g. hikaru)"
+                  value={usernameInput}
+                  onChange={(e) => setUsernameInput(e.target.value)}
+                  placeholder="Enter Chess.com username"
                   className="flex-1 bg-[#F5F2EB] border border-[#D8D1C3] rounded-xl px-3 py-2 text-xs text-[#1F1E1B]"
                 />
                 <button
-                  onClick={handleFetchChessCom}
-                  disabled={fetchingChessCom}
+                  onClick={() => syncAllChessComGames(usernameInput, false)}
+                  disabled={syncingGames}
                   className="bg-[#2C3E2D] hover:bg-[#223123] disabled:opacity-50 text-[#FAF8F4] px-4 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
                 >
-                  {fetchingChessCom ? (
+                  {syncingGames ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
                   ) : (
                     <Download className="w-3.5 h-3.5" />
                   )}
-                  <span>Fetch</span>
+                  <span>{syncingGames ? 'Syncing…' : 'Sync All'}</span>
                 </button>
               </div>
+              {syncProgress && (
+                <p className="mt-2 text-[11px] font-mono text-[#2C3E2D]">{syncProgress}</p>
+              )}
             </div>
 
-            {/* Bulk PGN Textarea */}
+            {/* Optional Bulk PGN Paste */}
             <div>
               <label className="block text-xs font-bold text-[#1F1E1B] mb-1.5">
-                Or Paste One or Multiple PGNs
+                Or Paste Extra PGNs Manually
               </label>
               <textarea
-                rows={5}
+                rows={4}
                 value={bulkPgnInput}
                 onChange={(e) => setBulkPgnInput(e.target.value)}
                 placeholder={'[Event "Live Chess"]\n[White "Player1"]\n[Black "Player2"]\n\n1. e4 e5 2. Nf3 Nc6...'}
                 className="w-full bg-[#F5F2EB] border border-[#D8D1C3] rounded-xl p-3 font-mono text-xs text-[#1F1E1B]"
               />
-              <div className="flex justify-end mt-3">
+              <div className="flex justify-between items-center mt-3">
+                {games.length > 0 ? (
+                  <button
+                    onClick={() => {
+                      setGames([]);
+                      setSelectedGameId('');
+                      localStorage.removeItem('ch_games_library');
+                      notify('Local game cache cleared.');
+                    }}
+                    className="text-[11px] text-[#8A2C22] hover:underline flex items-center gap-1 cursor-pointer"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    <span>Reset cached games</span>
+                  </button>
+                ) : (
+                  <span />
+                )}
                 <button
                   onClick={handleBulkPgnImport}
                   className="bg-[#2C3E2D] hover:bg-[#223123] text-[#FAF8F4] px-4 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
                 >
                   <Upload className="w-3.5 h-3.5" />
-                  <span>Add PGNs to Library</span>
+                  <span>Add PGNs</span>
                 </button>
               </div>
             </div>
@@ -1307,27 +1709,23 @@ Provide a structured, honest long-term coaching report with:
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <p className="text-xs text-[#6B675E] mb-4 leading-relaxed">
-              Your Cloudflare Worker automatically receives your signed-in Google Auth token so only your whitelisted Gmail can call Gemini.
-            </p>
 
             <div className="space-y-4">
               <div>
                 <label className="block text-xs font-bold text-[#1F1E1B] mb-1">
-                  Option A: Authenticated Cloudflare Worker URL (Recommended)
+                  Authenticated Cloudflare Worker URL
                 </label>
                 <input
                   type="text"
                   value={workerEndpoint}
                   onChange={(e) => setWorkerEndpoint(e.target.value)}
-                  placeholder="https://chesshelper-coach.patteri6907.workers.dev"
                   className="w-full bg-[#F5F2EB] border border-[#D8D1C3] rounded-lg px-3 py-2 font-mono text-xs text-[#1F1E1B]"
                 />
               </div>
 
               <div>
                 <label className="block text-xs font-bold text-[#1F1E1B] mb-1">
-                  Option B: Direct Gemini API Key (Fallback if Worker URL is blank)
+                  Optional Direct Gemini API Key (Fallback)
                 </label>
                 <input
                   type="password"
@@ -1343,7 +1741,7 @@ Provide a structured, honest long-term coaching report with:
               <button
                 onClick={() => {
                   setShowSettingsModal(false);
-                  notify('Connection settings saved.');
+                  notify('Settings saved.');
                 }}
                 className="px-4 py-2 rounded-lg text-xs font-semibold bg-[#2C3E2D] hover:bg-[#223123] text-white cursor-pointer"
               >
@@ -1356,3 +1754,4 @@ Provide a structured, honest long-term coaching report with:
     </div>
   );
 }
+```
