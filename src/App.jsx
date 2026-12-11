@@ -1359,6 +1359,38 @@ Write a clear, encouraging, easy-to-scan report with 3 short sections and bullet
                             className={`absolute top-0.5 left-1 text-[10px] font-mono font-bold ${
                               isDark ? 'text-[#EBECD0]' : 'text-[#739552]'
                             }`}
+                          >
+                            {8 - r}
+                          </span>
+                        )}
+
+                        {rIdx === 7 && (
+                          <span
+                            className={`absolute bottom-0.5 right-1 text-[10px] font-mono font-bold ${
+                              isDark ? 'text-[#EBECD0]' : 'text-[#739552]'
+                            }`}
+                          >
+                            {String.fromCharCode(97 + c)}
+                          </span>
+                        )}
+
+                        {piece && (
+                          <span
+                            className={`relative z-10 text-4xl sm:text-[44px] leading-none drop-shadow-xs ${
+                              isWhitePiece(piece)
+                                ? 'text-white [text-shadow:0_1px_2px_rgba(0,0,0,0.75)]'
+                                : 'text-[#1C1B18]'
+                            }`}
+                          >
+                            {PIECE_UNICODE[piece]}
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+
               {/* SVG Overlay for Stockfish (Green) & Coach Visual (Blue) Arrows */}
               {(bestArrowStart || coachVisuals.arrows.length > 0) && (
                 <svg
