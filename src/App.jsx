@@ -1,4 +1,3 @@
-```react
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { initializeApp } from 'firebase/app';
 import {
@@ -13,6 +12,9 @@ import {
   doc,
   setDoc,
   getDoc,
+  collection,
+  getDocs,
+  writeBatch,
 } from 'firebase/firestore';
 import {
   ChevronLeft,
@@ -33,6 +35,7 @@ import {
   LogOut,
   ShieldCheck,
   Cpu,
+  Cloud,
 } from 'lucide-react';
 
 // ============================================================================
@@ -302,6 +305,13 @@ function findSuggestedBestMoveHeuristic(board, isWhiteTurn) {
   return bestMove;
 }
 
+// Create a safe Firestore document ID from any game URL or PGN signature
+function makeSafeDocId(rawKey) {
+  return btoa(unescape(encodeURIComponent(rawKey)))
+    .replace(/[^a-zA-Z0-9]/g, '')
+    .slice(0, 64);
+}
+
 function parseSinglePgn(rawPgn, index = 0, extraMeta = {}) {
   const headers = {};
   const headerRegex = /\[(\w+)\s+"([^"]*)"\]/g;
@@ -360,10 +370,15 @@ function parseSinglePgn(rawPgn, index = 0, extraMeta = {}) {
     });
   });
 
-  const uniqueUrl = extraMeta.url || headers.Link || headers.Site + '-' + headers.Date + '-' + headers.White + '-' + headers.Black + '-' + tokens.slice(0, 6).join('');
+  const uniqueUrl =
+    extraMeta.url ||
+    headers.Link ||
+    `${headers.Site || 'Chess'}-${headers.Date || ''}-${headers.White || ''}-${headers.Black || ''}-${tokens.slice(0, 8).join('')}`;
+
+  const docId = makeSafeDocId(uniqueUrl || `game-${index}-${Date.now()}`);
 
   return {
-    id: extraMeta.url || `game-${Date.now()}-${index}-${Math.random().toString(36).slice(2, 6)}`,
+    id: docId,
     uniqueKey: uniqueUrl,
     endTime: extraMeta.end_time || 0,
     timeClass: extraMeta.time_class || headers.TimeControl || '',
@@ -423,7 +438,7 @@ async function createStockfishWorker() {
   }
 }
 
-function evaluatePositionWithStockfish(worker, fen, isWhiteToMove, depth = 11) {
+function evaluatePositionWithStockfish(worker, fen, isWhiteToMove, depth = 10) {
   return new Promise((resolve) => {
     let bestMoveUci = null;
     let scoreCp = 0;
@@ -478,20 +493,19 @@ export default function App() {
   const [authLoading, setAuthLoading] = useState(true);
   const [authError, setAuthError] = useState('');
 
-  // Saved Chess.com Username & Auto-Sync State
+  // Cloud & Local Sync State
   const [savedChessComUser, setSavedChessComUser] = useState(
     () => localStorage.getItem('ch_chesscom_user') || ''
   );
   const [usernameInput, setUsernameInput] = useState(
     () => localStorage.getItem('ch_chesscom_user') || ''
   );
+  const [loadingCloudLibrary, setLoadingCloudLibrary] = useState(false);
+  const [cloudStatus, setCloudStatus] = useState('Local');
   const [syncingGames, setSyncingGames] = useState(false);
   const [syncProgress, setSyncProgress] = useState('');
-  const [lastSyncedAt, setLastSyncedAt] = useState(
-    () => localStorage.getItem('ch_last_synced') || ''
-  );
 
-  // Games Library (Persisted in localStorage so all downloaded games stay ready)
+  // Games Library
   const [games, setGames] = useState(() => {
     try {
       const saved = localStorage.getItem('ch_games_library');
@@ -519,7 +533,7 @@ export default function App() {
   const [gameFilter, setGameFilter] = useState('');
 
   // Stockfish Analysis Progress
-  const [analyzingProgress, setAnalyzingProgress] = useState(null); // { current, total } | null
+  const [analyzingProgress, setAnalyzingProgress] = useState(null);
 
   // Navigation & Modals
   const [activeTab, setActiveTab] = useState('review');
@@ -541,17 +555,17 @@ export default function App() {
   const [longTermReport, setLongTermReport] = useState('');
   const [loadingLongTerm, setLoadingLongTerm] = useState(false);
   const [toast, setToast] = useState('');
-  const initialAutoSyncDone = useRef(false);
+  const bootHydrationDone = useRef(false);
 
   const notify = (msg) => {
     setToast(msg);
     setTimeout(() => setToast(''), 4000);
   };
 
-  // Persist compact PGN library in localStorage whenever games change
+  // Persist compact PGN library in localStorage as fast offline cache
   useEffect(() => {
     try {
-      const compact = games.slice(0, 250).map((g) => ({
+      const compact = games.slice(0, 400).map((g) => ({
         uniqueKey: g.uniqueKey,
         endTime: g.endTime,
         timeClass: g.timeClass,
@@ -559,7 +573,7 @@ export default function App() {
       }));
       localStorage.setItem('ch_games_library', JSON.stringify(compact));
     } catch (e) {
-      console.warn('Storage quota reached:', e);
+      console.warn('Local cache quota reached:', e);
     }
   }, [games]);
 
@@ -571,39 +585,103 @@ export default function App() {
     localStorage.setItem('ch_gemini_key', directGeminiKey);
   }, [directGeminiKey]);
 
-  // Listen to Firebase Auth & Load Saved Profile from Firestore
+  // Save a batch of games to Firebase Firestore (users/{uid}/games/{docId})
+  const saveGamesToFirestore = async (currentUser, gameObjects) => {
+    if (!currentUser || gameObjects.length === 0) return;
+    try {
+      // Firestore writeBatch handles up to 500 writes per batch
+      for (let i = 0; i < gameObjects.length; i += 400) {
+        const slice = gameObjects.slice(i, i + 400);
+        const batch = writeBatch(db);
+        for (const g of slice) {
+          const ref = doc(db, 'users', currentUser.uid, 'games', g.id);
+          batch.set(
+            ref,
+            {
+              uniqueKey: g.uniqueKey,
+              endTime: g.endTime || 0,
+              timeClass: g.timeClass || '',
+              pgn: g.pgn,
+            },
+            { merge: true }
+          );
+        }
+        await batch.commit();
+      }
+      setCloudStatus('Firestore Synced');
+    } catch (err) {
+      console.warn('Firestore save warning (check Firestore rules):', err);
+      setCloudStatus('Local Only (Enable Firestore Rules)');
+    }
+  };
+
+  // Load saved profile + ALL saved games from Firestore when user signs in
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (currentUser) => {
       setUser(currentUser);
       setAuthLoading(false);
 
-      if (currentUser) {
+      if (currentUser && !bootHydrationDone.current) {
+        bootHydrationDone.current = true;
+        setLoadingCloudLibrary(true);
         try {
-          const userDocRef = doc(db, 'users', currentUser.uid);
-          const snap = await getDoc(userDocRef);
-          if (snap.exists()) {
-            const data = snap.data();
-            if (data.chessComUsername && !savedChessComUser) {
-              setSavedChessComUser(data.chessComUsername);
-              setUsernameInput(data.chessComUsername);
-              localStorage.setItem('ch_chesscom_user', data.chessComUsername);
+          // 1. Fetch user profile (saved Chess.com username)
+          const profileRef = doc(db, 'users', currentUser.uid);
+          const profileSnap = await getDoc(profileRef);
+          let resolvedUsername = savedChessComUser;
+
+          if (profileSnap.exists()) {
+            const pData = profileSnap.data();
+            if (pData.chessComUsername) {
+              resolvedUsername = pData.chessComUsername;
+              setSavedChessComUser(resolvedUsername);
+              setUsernameInput(resolvedUsername);
+              localStorage.setItem('ch_chesscom_user', resolvedUsername);
             }
           }
+
+          // 2. Fetch ALL games stored on the Firebase Firestore server
+          const gamesColRef = collection(db, 'users', currentUser.uid, 'games');
+          const gamesSnap = await getDocs(gamesColRef);
+          const cloudGames = [];
+          gamesSnap.forEach((docSnap) => {
+            const d = docSnap.data();
+            if (d.pgn) {
+              cloudGames.push(
+                parseSinglePgn(d.pgn, cloudGames.length, {
+                  url: d.uniqueKey || docSnap.id,
+                  end_time: d.endTime || 0,
+                  time_class: d.timeClass || '',
+                })
+              );
+            }
+          });
+
+          let mergedGames = [...games];
+          if (cloudGames.length > 0) {
+            const byKey = new Map();
+            [...cloudGames, ...mergedGames].forEach((g) => byKey.set(g.uniqueKey, g));
+            mergedGames = Array.from(byKey.values()).sort(
+              (a, b) => (b.endTime || 0) - (a.endTime || 0)
+            );
+            setGames(mergedGames);
+            setCloudStatus('Firestore Synced');
+          }
+
+          // 3. Auto-check Chess.com for any brand-new games played since last visit
+          if (resolvedUsername) {
+            await syncAllChessComGames(resolvedUsername, true, currentUser, mergedGames);
+          }
         } catch (err) {
-          console.warn('Firestore profile read skipped:', err);
+          console.warn('Firestore load error:', err);
+          setCloudStatus('Local Cache');
+        } finally {
+          setLoadingCloudLibrary(false);
         }
       }
     });
     return () => unsub();
   }, []);
-
-  // Auto-sync newer Chess.com games on startup once signed in
-  useEffect(() => {
-    if (user && savedChessComUser && !initialAutoSyncDone.current) {
-      initialAutoSyncDone.current = true;
-      syncAllChessComGames(savedChessComUser, true);
-    }
-  }, [user, savedChessComUser]);
 
   // Select first game automatically when games load
   useEffect(() => {
@@ -659,7 +737,6 @@ export default function App() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [activeGame, showImportModal, showSettingsModal]);
 
-  // Sign In / Sign Out
   const handleGoogleSignIn = async () => {
     setAuthError('');
     try {
@@ -674,17 +751,25 @@ export default function App() {
   };
 
   // ==========================================================================
-  // FULL CHESS.COM ARCHIVE DOWNLOAD + INCREMENTAL UPDATE
+  // FULL CHESS.COM ARCHIVE DOWNLOAD + FIRESTORE PERSISTENCE
   // ==========================================================================
-  const syncAllChessComGames = async (targetUsername, isSilentBackground = false) => {
+  const syncAllChessComGames = async (
+    targetUsername,
+    isSilentBackground = false,
+    overrideUser = null,
+    overrideExistingGames = null
+  ) => {
     const cleanUser = (targetUsername || usernameInput).trim().toLowerCase();
+    const activeAuthUser = overrideUser || user;
+    const baseLibrary = overrideExistingGames || games;
+
     if (!cleanUser) {
       notify('Enter your Chess.com username first.');
       return;
     }
 
     setSyncingGames(true);
-    setSyncProgress('Checking Chess.com archives…');
+    setSyncProgress('Fetching Chess.com monthly archives…');
 
     try {
       const archivesRes = await fetch(
@@ -693,31 +778,29 @@ export default function App() {
       if (!archivesRes.ok) throw new Error(`Chess.com user "${cleanUser}" not found.`);
 
       const archivesData = await archivesRes.json();
-      const archiveUrls = (archivesData.archives || []).slice().reverse(); // Newest months first
+      const archiveUrls = (archivesData.archives || []).slice().reverse();
       if (archiveUrls.length === 0) throw new Error('No games found on Chess.com.');
 
-      // Save username persistently
       setSavedChessComUser(cleanUser);
       setUsernameInput(cleanUser);
       localStorage.setItem('ch_chesscom_user', cleanUser);
 
-      if (user) {
+      if (activeAuthUser) {
         setDoc(
-          doc(db, 'users', user.uid),
+          doc(db, 'users', activeAuthUser.uid),
           { chessComUsername: cleanUser, updatedAt: new Date().toISOString() },
           { merge: true }
         ).catch(() => {});
       }
 
-      const existingKeys = new Set(games.map((g) => g.uniqueKey));
+      const existingKeys = new Set(baseLibrary.map((g) => g.uniqueKey));
       const newlyFetched = [];
       let hitAlreadySyncedMonth = false;
 
-      // Loop through ALL monthly archives (newest -> oldest), stopping early if we hit already-synced games during incremental updates
       for (let i = 0; i < archiveUrls.length; i++) {
         const url = archiveUrls[i];
         const monthLabel = url.split('/').slice(-2).join('/');
-        setSyncProgress(`Scanning ${monthLabel} (${i + 1}/${archiveUrls.length})…`);
+        setSyncProgress(`Archive ${monthLabel} (${i + 1}/${archiveUrls.length})…`);
 
         const monthRes = await fetch(url);
         if (!monthRes.ok) continue;
@@ -744,28 +827,35 @@ export default function App() {
           newInThisMonth++;
         }
 
-        // If doing an incremental sync and we caught up to previously downloaded games, stop fetching older months
         if (hitAlreadySyncedMonth && newInThisMonth === 0) {
           break;
         }
       }
 
-      const nowStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-      setLastSyncedAt(nowStr);
-      localStorage.setItem('ch_last_synced', nowStr);
-
       if (newlyFetched.length > 0) {
-        setGames((prev) => {
-          const combined = [...newlyFetched, ...prev];
-          combined.sort((a, b) => (b.endTime || 0) - (a.endTime || 0));
-          return combined;
-        });
-        if (!selectedGameId) {
-          setSelectedGameId(newlyFetched[0].id);
+        const combined = [...newlyFetched, ...baseLibrary].sort(
+          (a, b) => (b.endTime || 0) - (a.endTime || 0)
+        );
+        setGames(combined);
+        if (!selectedGameId && combined.length > 0) {
+          setSelectedGameId(combined[0].id);
         }
-        notify(`Downloaded ${newlyFetched.length} new game(s) for ${cleanUser}!`);
-      } else if (!isSilentBackground) {
-        notify(`Library is already up to date (${games.length} games).`);
+
+        // Persist newly downloaded games to Firebase Firestore server!
+        if (activeAuthUser) {
+          setSyncProgress(`Saving ${newlyFetched.length} games to Firebase…`);
+          await saveGamesToFirestore(activeAuthUser, newlyFetched);
+        }
+
+        notify(`Synced ${newlyFetched.length} new game(s) (${combined.length} total)!`);
+      } else {
+        // Ensure existing local games are backed up to Firestore too
+        if (activeAuthUser && baseLibrary.length > 0 && !isSilentBackground) {
+          await saveGamesToFirestore(activeAuthUser, baseLibrary);
+        }
+        if (!isSilentBackground) {
+          notify(`All ${baseLibrary.length} games are up to date.`);
+        }
       }
 
       setShowImportModal(false);
@@ -780,7 +870,7 @@ export default function App() {
   };
 
   // ==========================================================================
-  // STOCKFISH REAL ENGINE ANALYSIS (Move-by-Move + Best Move Arrows)
+  // STOCKFISH REAL ENGINE ANALYSIS
   // ==========================================================================
   const analyzeActiveGameWithStockfish = async () => {
     if (!activeGame || analyzingProgress) return;
@@ -793,7 +883,6 @@ export default function App() {
     let mistakes = 0;
 
     try {
-      // First pass: evaluate positions with Stockfish (or heuristic fallback)
       for (let idx = 0; idx < totalFrames; idx++) {
         const frame = updatedFrames[idx];
         const isWhiteToMove = idx % 2 === 0;
@@ -811,7 +900,6 @@ export default function App() {
         }
       }
 
-      // Second pass: compare each move against the position before it
       for (let idx = 1; idx < totalFrames; idx++) {
         const prevFrame = updatedFrames[idx - 1];
         const currFrame = updatedFrames[idx];
@@ -837,11 +925,7 @@ export default function App() {
           if (prevFrame.engineBestUci) {
             const from = prevFrame.engineBestUci.slice(0, 2);
             const to = prevFrame.engineBestUci.slice(2, 4);
-            bestMove = {
-              from,
-              to,
-              san: `${from}→${to}`,
-            };
+            bestMove = { from, to, san: `${from}→${to}` };
           } else {
             bestMove = findSuggestedBestMoveHeuristic(prevFrame.board, isWhiteMove);
           }
@@ -879,6 +963,7 @@ export default function App() {
   // ==========================================================================
   const callCoachAI = async (prompt) => {
     if (workerEndpoint.trim()) {
+      // Always force-refresh the Firebase ID token so it never expires
       const idToken = user ? await user.getIdToken(true) : '';
       const res = await fetch(workerEndpoint.trim(), {
         method: 'POST',
@@ -979,7 +1064,7 @@ Please explain in 3–4 crisp bullet points:
         })
         .join('\n');
 
-      const prompt = `You are reviewing the ${sampleCount} most recent games (out of ${games.length} total downloaded) for player "${savedChessComUser || activeGame?.white || 'the student'}".
+      const prompt = `You are reviewing the ${sampleCount} most recent games (out of ${games.length} total saved) for player "${savedChessComUser || activeGame?.white || 'the student'}".
 Here are the game summaries and opening sequences:
 ${summaries}
 
@@ -997,7 +1082,7 @@ Provide a structured, honest long-term coaching report with:
     }
   };
 
-  const handleBulkPgnImport = () => {
+  const handleBulkPgnImport = async () => {
     if (!bulkPgnInput.trim()) return;
     const parsed = parseBulkPgns(bulkPgnInput);
     setGames((prev) => [...parsed, ...prev]);
@@ -1005,7 +1090,10 @@ Provide a structured, honest long-term coaching report with:
     setCurrentPly(0);
     setBulkPgnInput('');
     setShowImportModal(false);
-    notify(`Added ${parsed.length} game(s) to your library.`);
+    if (user) {
+      await saveGamesToFirestore(user, parsed);
+    }
+    notify(`Saved ${parsed.length} game(s) to your library.`);
   };
 
   // ==========================================================================
@@ -1036,7 +1124,7 @@ Provide a structured, honest long-term coaching report with:
             ChessHelper
           </h1>
           <p className="text-sm text-[#5C584F] leading-relaxed mb-6">
-            Sign in with your authorized Google account to sync your Chess.com archive, run Stockfish move-by-move analysis, and unlock your private Gemini coach.
+            Sign in with your authorized Google account to load your cloud game archive, run Stockfish analysis, and unlock your private Gemini coach.
           </p>
 
           {authError && (
@@ -1091,13 +1179,19 @@ Provide a structured, honest long-term coaching report with:
       <header className="bg-[#FAF8F4] border-b border-[#D8D1C3] px-5 py-3 flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-6">
           <div>
-            <h1 className="font-serif text-xl font-bold tracking-tight text-[#1F1E1B]">
-              ChessHelper
-            </h1>
+            <div className="flex items-center gap-2">
+              <h1 className="font-serif text-xl font-bold tracking-tight text-[#1F1E1B]">
+                ChessHelper
+              </h1>
+              <span className="inline-flex items-center gap-1 text-[10px] font-mono px-2 py-0.5 rounded-full bg-[#EFECE4] border border-[#D8D1C3] text-[#2C3E2D]">
+                <Cloud className="w-2.5 h-2.5" />
+                {loadingCloudLibrary ? 'Loading Cloud…' : cloudStatus}
+              </span>
+            </div>
             <p className="text-[11px] text-[#6B675E]">
               {savedChessComUser
-                ? `Synced: ${savedChessComUser} (${games.length} games)${lastSyncedAt ? ` · ${lastSyncedAt}` : ''}`
-                : 'Attach your Chess.com username to sync all games'}
+                ? `Linked: ${savedChessComUser} · ${games.length} games saved`
+                : 'Attach your Chess.com username once to save all games'}
             </p>
           </div>
 
@@ -1127,9 +1221,9 @@ Provide a structured, honest long-term coaching report with:
           </nav>
         </div>
 
-        {/* Right Controls: One-Click Sync + Account Setup */}
+        {/* Right Controls */}
         <div className="flex items-center gap-2">
-          {savedChessComUser ? (
+          {savedChessComUser && (
             <button
               onClick={() => syncAllChessComGames(savedChessComUser, false)}
               disabled={syncingGames}
@@ -1138,7 +1232,7 @@ Provide a structured, honest long-term coaching report with:
               <RefreshCw className={`w-3.5 h-3.5 ${syncingGames ? 'animate-spin' : ''}`} />
               <span>{syncingGames ? syncProgress || 'Syncing…' : 'Sync New Games'}</span>
             </button>
-          ) : null}
+          )}
 
           <button
             onClick={() => setShowImportModal(true)}
@@ -1167,15 +1261,15 @@ Provide a structured, honest long-term coaching report with:
       </header>
 
       {/* ==================================================================== */}
-      {/* ONBOARDING BANNER IF NO USERNAME ATTACHED YET                        */}
+      {/* ONBOARDING BANNER IF NO GAMES SAVED YET                              */}
       {/* ==================================================================== */}
-      {games.length === 0 && (
+      {games.length === 0 && !loadingCloudLibrary && (
         <div className="max-w-xl mx-auto my-12 bg-[#FAF8F4] border border-[#D8D1C3] rounded-2xl p-8 text-center shadow-xs">
           <h2 className="font-serif text-2xl font-bold text-[#1F1E1B] mb-2">
             Connect Your Chess.com Account
           </h2>
           <p className="text-xs text-[#5C584F] leading-relaxed mb-5">
-            Enter your Chess.com username once to download your full game history. After that, ChessHelper automatically checks for newer games every time you open it.
+            Enter your Chess.com username once to download your entire game history to your Firebase cloud database. Every refresh will load your saved games automatically.
           </p>
           <div className="flex gap-2 max-w-md mx-auto">
             <input
@@ -1210,7 +1304,7 @@ Provide a structured, honest long-term coaching report with:
       {/* ==================================================================== */}
       {games.length > 0 && activeTab === 'review' && (
         <main className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 grid grid-cols-1 lg:grid-cols-12 gap-6">
-          {/* LEFT COLUMN: FULL DOWNLOADED GAMES LIBRARY (3 cols) */}
+          {/* LEFT COLUMN: FULL SAVED GAMES LIBRARY (3 cols) */}
           <aside className="lg:col-span-3 bg-[#FAF8F4] border border-[#D8D1C3] rounded-2xl p-4 flex flex-col max-h-[82vh]">
             <div className="flex items-center justify-between mb-2">
               <h2 className="font-serif font-bold text-sm text-[#1F1E1B]">
@@ -1566,7 +1660,7 @@ Provide a structured, honest long-term coaching report with:
                   Long-Term Pattern Scan
                 </h2>
                 <p className="text-xs text-[#5C584F] mt-1">
-                  Scans your downloaded library ({games.length} total games for{' '}
+                  Scans your saved cloud library ({games.length} total games for{' '}
                   <strong>{savedChessComUser || 'your account'}</strong>) to spot recurring opening habits and tactical blind spots.
                 </p>
               </div>
@@ -1606,7 +1700,7 @@ Provide a structured, honest long-term coaching report with:
           <div className="bg-[#FAF8F4] border border-[#D8D1C3] rounded-2xl max-w-lg w-full p-6 shadow-xl">
             <div className="flex items-center justify-between mb-4">
               <h3 className="font-serif text-lg font-bold text-[#1F1E1B]">
-                Chess.com Auto-Sync &amp; PGNs
+                Chess.com Cloud Sync &amp; PGNs
               </h3>
               <button
                 onClick={() => setShowImportModal(false)}
@@ -1619,10 +1713,10 @@ Provide a structured, honest long-term coaching report with:
             {/* Chess.com Full Archive Sync */}
             <div className="mb-5 pb-5 border-b border-[#E5DFD2]">
               <label className="block text-xs font-bold text-[#1F1E1B] mb-1">
-                Attached Chess.com Username (Downloads Full History &amp; Auto-Updates)
+                Attached Chess.com Username (Downloads Full History to Cloud)
               </label>
               <p className="text-[11px] text-[#6B675E] mb-2.5">
-                Once attached, all your past games are saved locally and newer games are fetched automatically whenever you open the app.
+                Once attached, all your past games are saved on your Firebase server and newer games are fetched automatically whenever you open the app.
               </p>
               <div className="flex gap-2">
                 <input
@@ -1674,7 +1768,7 @@ Provide a structured, honest long-term coaching report with:
                     className="text-[11px] text-[#8A2C22] hover:underline flex items-center gap-1 cursor-pointer"
                   >
                     <Trash2 className="w-3 h-3" />
-                    <span>Reset cached games</span>
+                    <span>Reset local cache</span>
                   </button>
                 ) : (
                   <span />
@@ -1754,4 +1848,3 @@ Provide a structured, honest long-term coaching report with:
     </div>
   );
 }
-```
