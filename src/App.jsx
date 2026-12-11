@@ -611,6 +611,7 @@ export default function App() {
   const [moveExplanation, setMoveExplanation] = useState('');
   const [loadingMoveExplain, setLoadingMoveExplain] = useState(false);
   const [telemetryDossier, setTelemetryDossier] = useState(null);
+  const [styleProfile, setStyleProfile] = useState(null);
   const [insightCards, setInsightCards] = useState([]);
   const [insightError, setInsightError] = useState('');
   const [batchScanStatus, setBatchScanStatus] = useState('');
@@ -1029,10 +1030,21 @@ export default function App() {
     const openingStats = {};
     const allUserBlunders = [];
     const recurringTacticalMisses = [];
+    const phaseMetrics = {
+      Opening: { moves: 0, cpLossSum: 0, blunders: 0 },
+      Middlegame: { moves: 0, cpLossSum: 0, blunders: 0 },
+      Endgame: { moves: 0, cpLossSum: 0, blunders: 0 },
+    };
+    let winningPositionsReached = 0;
+    let winningPositionsConverted = 0;
+    let totalCapturesOrChecks = 0;
+    let totalUserMoves = 0;
+    let totalGameLengthMoves = 0;
 
     try {
       for (let gIdx = 0; gIdx < targetGames.length; gIdx++) {
         const game = targetGames[gIdx];
+        totalGameLengthMoves += Math.ceil((game.frames.length - 1) / 2);
         setBatchScanStatus(
           `Stockfish evaluating game ${gIdx + 1}/${targetGames.length} (${game.opening})…`
         );
@@ -1087,9 +1099,15 @@ export default function App() {
         }
 
         // Analyze user moves in this game
+        let hadWinningAdvantage = false;
         for (let ply = 1; ply <= maxPly; ply++) {
           const currFrame = game.frames[ply];
           if (currFrame.turn !== userColor) continue;
+
+          totalUserMoves += 1;
+          if (currFrame.san.includes('x') || currFrame.san.includes('+')) {
+            totalCapturesOrChecks += 1;
+          }
 
           const prevFrame = game.frames[ply - 1];
           const prevEvalWhite = evals[ply - 1].evalWhite;
@@ -1098,11 +1116,17 @@ export default function App() {
           // Positive drop means the user lost advantage
           const userEvalBefore = userColor === 'w' ? prevEvalWhite : -prevEvalWhite;
           const userEvalAfter = userColor === 'w' ? currEvalWhite : -currEvalWhite;
+          if (userEvalBefore >= 2.0) hadWinningAdvantage = true;
+
           const evalDrop = Math.round((userEvalBefore - userEvalAfter) * 100) / 100;
           const cpLoss = Math.max(0, Math.round(evalDrop * 100));
 
           const fullMoveNumber = Math.ceil(ply / 2);
           const phase = getGamePhase(ply, game.frames.length - 1);
+
+          phaseMetrics[phase].moves += 1;
+          phaseMetrics[phase].cpLossSum += cpLoss;
+          if (evalDrop >= 2.0) phaseMetrics[phase].blunders += 1;
 
           // Track Opening Leak Rate (first 10 moves)
           if (fullMoveNumber <= 10) {
@@ -1148,6 +1172,11 @@ export default function App() {
             allUserBlunders.push(record);
           }
         }
+
+        if (hadWinningAdvantage) {
+          winningPositionsReached += 1;
+          if (outcome === 'win') winningPositionsConverted += 1;
+        }
       }
     } finally {
       if (sfWorker) sfWorker.terminate();
@@ -1166,20 +1195,68 @@ export default function App() {
     // Sort blunders by largest eval drop
     allUserBlunders.sort((a, b) => parseFloat(b.evalDrop) - parseFloat(a.evalDrop));
 
+    const phaseBreakdown = Object.entries(phaseMetrics).map(([phase, data]) => ({
+      phase,
+      movesAnalyzed: data.moves,
+      avgCpLoss: data.moves > 0 ? Math.round(data.cpLossSum / data.moves) : 0,
+      majorBlunders: data.blunders,
+    }));
+
     return {
       gamesAnalyzed: targetGames.length,
       player: savedChessComUser || 'User',
+      styleTelemetry: {
+        avgGameLengthMoves: Math.round(totalGameLengthMoves / Math.max(1, targetGames.length)),
+        forcingMoveRatePct: Math.round((totalCapturesOrChecks / Math.max(1, totalUserMoves)) * 100),
+        winningAdvantageConversion: `${winningPositionsConverted}/${winningPositionsReached} games (+2.0 or better converted to wins)`,
+        phaseBreakdown,
+      },
       openingLeakRates: openingLeakSummary,
       topWorstBlunders: allUserBlunders.slice(0, 6),
       missedWinningTactics: recurringTacticalMisses.slice(0, 4),
     };
   };
 
-  // Extract a valid JSON array even if Gemini adds markdown fences or surrounding text
-  function parseJsonArraySafely(rawText) {
+  // Extract a valid JSON object even if Gemini adds markdown fences or surrounding text
+  function parseAuditJsonSafely(rawText) {
     if (!rawText || typeof rawText !== 'string') {
       throw new Error('Empty response from AI coach.');
     }
+    const stripped = rawText
+      .replace(/```json/gi, '')
+      .replace(/```/g, '')
+      .trim();
+
+    const firstBrace = stripped.indexOf('{');
+    const lastBrace = stripped.lastIndexOf('}');
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+      const objSlice = stripped
+        .slice(firstBrace, lastBrace + 1)
+        .replace(/,\s*([\]}])/g, '$1');
+      const parsedObj = JSON.parse(objSlice);
+      if (parsedObj && Array.isArray(parsedObj.blunderCards)) {
+        return {
+          styleProfile: parsedObj.styleProfile || null,
+          blunderCards: parsedObj.blunderCards,
+        };
+      }
+    }
+
+    // Fallback if model returned a bare array
+    const startIdx = stripped.indexOf('[');
+    const endIdx = stripped.lastIndexOf(']');
+    if (startIdx !== -1 && endIdx > startIdx) {
+      const arrSlice = stripped
+        .slice(startIdx, endIdx + 1)
+        .replace(/,\s*([\]}])/g, '$1');
+      return {
+        styleProfile: null,
+        blunderCards: JSON.parse(arrSlice),
+      };
+    }
+
+    throw new Error('AI response did not contain valid audit JSON.');
+  }
     const stripped = rawText
       .replace(/```json/gi, '')
       .replace(/```/g, '')
@@ -1203,144 +1280,81 @@ export default function App() {
   }
 
   // ==========================================================================
-  // GEMINI COACH CALLER (Authenticated Cloudflare Worker + Direct Fallback)
-  // ==========================================================================
-  const callCoachAI = async (prompt, requireJson = false) => {
-    const directSystemPrompt = [
-      'You are a direct, analytical chess coach. Zero cheerleading, zero horoscope flattery, zero patronizing metaphors.',
-      'Base every statement strictly on Stockfish evaluation drops, centipawn loss numbers, and concrete board geometry.',
-      'Explain tactical refutations and piece interactions clearly in plain, accessible English without long notation chains.',
-      requireJson
-        ? 'CRITICAL: Output ONLY a valid raw JSON array. Do not include markdown code fences (```json), greetings, or trailing commentary.'
-        : '',
-    ]
-      .filter(Boolean)
-      .join('\n');
-
-    if (workerEndpoint.trim()) {
-      const idToken = user ? await user.getIdToken(true) : '';
-      const res = await fetch(workerEndpoint.trim(), {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
-        },
-        body: JSON.stringify({ prompt }),
-      });
-
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || `Worker returned HTTP ${res.status}`);
-      }
-      return data.reply;
-    }
-
-    if (directGeminiKey.trim()) {
-      const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${directGeminiKey.trim()}`;
-      const res = await fetch(apiUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          systemInstruction: {
-            parts: [{ text: directSystemPrompt }],
-          },
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error?.message || 'Direct Gemini API call failed.');
-      }
-      return data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-    }
-
-    throw new Error('No Cloudflare Worker URL or Gemini API Key configured.');
-  };
-
-  const handleExplainCurrentMove = async () => {
-    if (!activeGame || !currentFrame) return;
-    setLoadingMoveExplain(true);
-    setMoveExplanation('');
-    try {
-      const bestHint = currentFrame.bestMove
-        ? `Stockfish recommends ${currentFrame.bestMove.san} instead.`
-        : '';
-
-      const evalDisplay =
-        currentFrame.mate !== null
-          ? `Mate in ${Math.abs(currentFrame.mate)}`
-          : `${currentFrame.eval > 0 ? '+' : ''}${currentFrame.eval}`;
-
-      const prompt = `Analyze this exact chess position directly and concisely (no flattery, no cheerleading):
-- Board FEN: ${currentFrame.fen}
-- Move just played: ${currentFrame.san} by ${currentFrame.turn === 'w' ? 'White' : 'Black'}
-- Stockfish evaluation: ${evalDisplay}
-- ${bestHint}
-
-Give 3 direct, concrete bullet points explaining:
-1. What changed tactically or structurally after this move.
-2. Any undefended pieces, open lines, or immediate threats in the position.
-3. The concrete best plan or refutation from this FEN.`;
-
-      const reply = await callCoachAI(prompt, false);
-      setMoveExplanation(reply);
-    } catch (err) {
-      setMoveExplanation(`Coach connection error: ${err.message}`);
-    } finally {
-      setLoadingMoveExplain(false);
-    }
-  };
-
-  // ==========================================================================
-  // RUN 15-GAME STOCKFISH AGGREGATION + STRUCTURED JSON COACHING CARDS
+  // RUN 15-GAME STOCKFISH AGGREGATION + STYLE PROFILE + BLUNDER CARDS
   // ==========================================================================
   const handleRunStructuredAudit = async () => {
     if (games.length === 0) return;
     setLoadingLongTerm(true);
     setInsightError('');
     setInsightCards([]);
+    setStyleProfile(null);
 
     try {
       const recent15 = games.slice(0, 15);
       const dossier = await buildStockfishTelemetryDossier(recent15);
       setTelemetryDossier(dossier);
 
-      setBatchScanStatus('Asking Gemini for JSON blunder & opening diagnosis…');
+      setBatchScanStatus('Asking Gemini for overall style profile & blunder cards…');
 
       const prompt = `Analyze this aggregated Stockfish evaluation telemetry across ${dossier.gamesAnalyzed} games for ${dossier.player}.
-Be direct, analytical, and concrete. Do NOT use cheerleading, flattery, or patronizing metaphors.
+Be direct, analytical, and concrete. Do NOT use cheerleading, horoscope flattery, or patronizing metaphors.
 
 STOCKFISH TELEMETRY JSON:
 ${JSON.stringify(dossier, null, 2)}
 
 TASK:
-Create 3 to 6 coaching cards based on the blunders, missed tactics, and opening leak rates above.
-Return ONLY a raw JSON array starting with [ and ending with ]. No markdown fences, no intro text.
-Each object MUST have these exact keys:
-[
-  {
-    "title": "Short specific mistake summary",
-    "category": "Opening Leak | Worst Blunder | Missed Winning Tactic",
-    "opening": "Opening name",
-    "evalSwing": "+1.5 to -3.2",
-    "gameId": "Exact gameId from telemetry",
-    "ply": 12,
-    "fen": "Exact fenBeforeMove from telemetry",
-    "badMove": "badMoveSan played",
-    "badMoveFrom": "badMoveFrom square (e.g. e6)",
-    "badMoveTo": "badMoveTo square (e.g. e5)",
-    "bestMove": "Stockfish recommended move (e.g. Nf6 or g8->f6)",
-    "bestMoveFrom": "bestMoveFrom square (e.g. g8)",
-    "bestMoveTo": "bestMoveTo square (e.g. f6)",
-    "explanation": "2-sentence concrete explanation of why the move lost evaluation and how the opponent punishes it."
-  }
-]`;
+Return ONLY a single raw JSON object starting with { and ending with }. No markdown fences, no intro text.
+It must contain TWO top-level keys:
+1. "styleProfile": an objective, data-backed diagnosis of how this player actually plays across phases (based on forcingMoveRatePct, phaseBreakdown CP loss, openingLeakRates, and winningAdvantageConversion).
+2. "blunderCards": 3 to 6 clickable cards for their worst blunders, missed winning tactics, or opening leaks.
+
+EXACT JSON SCHEMA:
+{
+  "styleProfile": {
+    "archetype": "Concise 3-5 word analytical label (e.g., 'Sharp Tactician with Conversion Leaks' or 'Solid Opening, Volatile Middlegame')",
+    "summary": "2-3 direct sentences summarizing their overall playing tendencies, pace, and where games are won or lost.",
+    "pillars": [
+      {
+        "label": "Opening & Structure",
+        "finding": "2 concrete sentences citing their actual opening choices and early CP loss behavior."
+      },
+      {
+        "label": "Middlegame & Calculation",
+        "finding": "2 concrete sentences analyzing their forcing move rate, tactical alertness, and blunder triggers."
+      },
+      {
+        "label": "Advantage Conversion & Endgame",
+        "finding": "2 concrete sentences analyzing how well they close out winning positions and their late-game accuracy."
+      }
+    ],
+    "primaryLeak": "1 direct sentence naming the single highest-impact habit costing them rating points right now."
+  },
+  "blunderCards": [
+    {
+      "title": "Short specific mistake summary",
+      "category": "Opening Leak | Worst Blunder | Missed Winning Tactic",
+      "opening": "Opening name",
+      "evalSwing": "+1.5 to -3.2",
+      "gameId": "Exact gameId from telemetry",
+      "ply": 12,
+      "fen": "Exact fenBeforeMove from telemetry",
+      "badMove": "badMoveSan played",
+      "badMoveFrom": "badMoveFrom square (e.g. e6)",
+      "badMoveTo": "badMoveTo square (e.g. e5)",
+      "bestMove": "Stockfish recommended move (e.g. Nf6 or g8->f6)",
+      "bestMoveFrom": "bestMoveFrom square (e.g. g8)",
+      "bestMoveTo": "bestMoveTo square (e.g. f6)",
+      "explanation": "2-sentence concrete explanation of why the move lost evaluation and how the opponent punishes it."
+    }
+  ]
+}`;
 
       const rawReply = await callCoachAI(prompt, true);
-      const parsedCards = parseJsonArraySafely(rawReply);
+      const parsedAudit = parseAuditJsonSafely(rawReply);
 
-      setInsightCards(parsedCards);
-      notify(`Audit complete: ${parsedCards.length} clickable board cards ready.`);
+      setStyleProfile(parsedAudit.styleProfile);
+      setInsightCards(parsedAudit.blunderCards);
+      notify(`Audit complete: style profile + ${parsedAudit.blunderCards.length} board cards ready.`);
     } catch (err) {
       console.error('Structured audit failed:', err);
       setInsightError(
@@ -2082,6 +2096,76 @@ Each object MUST have these exact keys:
               </div>
             )}
           </div>
+
+          {/* OVERALL PLAYING STYLE PROFILE (Analytical, Telemetry-Grounded) */}
+          {styleProfile && (
+            <div className="bg-[#FAF8F4] border border-[#D8D1C3] rounded-2xl p-6 shadow-xs space-y-5">
+              <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[#E5DFD2] pb-4">
+                <div>
+                  <span className="text-[10px] font-mono uppercase tracking-wider px-2.5 py-0.5 rounded bg-[#EFECE4] text-[#2C3E2D] font-semibold">
+                    Overall Playing Style Profile
+                  </span>
+                  <h3 className="font-serif text-xl font-bold text-[#1F1E1B] mt-2">
+                    {styleProfile.archetype}
+                  </h3>
+                  <p className="text-[13px] text-[#2C2A25] leading-6 mt-1.5 max-w-3xl">
+                    {styleProfile.summary}
+                  </p>
+                </div>
+
+                {telemetryDossier?.styleTelemetry && (
+                  <div className="flex flex-wrap gap-2 text-[11px] font-mono">
+                    <div className="bg-[#F5F2EB] border border-[#E5DFD2] px-3 py-2 rounded-xl">
+                      <div className="text-[#6B675E] text-[10px]">Forcing Moves</div>
+                      <div className="font-bold text-[#1F1E1B]">
+                        {telemetryDossier.styleTelemetry.forcingMoveRatePct}% captures/checks
+                      </div>
+                    </div>
+                    <div className="bg-[#F5F2EB] border border-[#E5DFD2] px-3 py-2 rounded-xl">
+                      <div className="text-[#6B675E] text-[10px]">Avg Length</div>
+                      <div className="font-bold text-[#1F1E1B]">
+                        {telemetryDossier.styleTelemetry.avgGameLengthMoves} moves
+                      </div>
+                    </div>
+                    <div className="bg-[#F5F2EB] border border-[#E5DFD2] px-3 py-2 rounded-xl">
+                      <div className="text-[#6B675E] text-[10px]">+2.0 Conversion</div>
+                      <div className="font-bold text-[#1F1E1B]">
+                        {telemetryDossier.styleTelemetry.winningAdvantageConversion}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {Array.isArray(styleProfile.pillars) && styleProfile.pillars.length > 0 && (
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                  {styleProfile.pillars.map((pillar, i) => (
+                    <div
+                      key={i}
+                      className="bg-[#F5F2EB] border border-[#E5DFD2] rounded-xl p-4"
+                    >
+                      <div className="text-xs font-mono font-bold text-[#2C3E2D] uppercase tracking-wide mb-1.5">
+                        {pillar.label}
+                      </div>
+                      <p className="text-[13px] text-[#1F1E1B] leading-6">
+                        {pillar.finding}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {styleProfile.primaryLeak && (
+                <div className="bg-[#FBEAE8] border border-[#E0B4AF] rounded-xl px-4 py-3 text-xs text-[#8A2C22] flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <div>
+                    <strong className="font-mono uppercase mr-1.5">Primary Rating Leak:</strong>
+                    <span className="text-[13px] text-[#5E1C15]">{styleProfile.primaryLeak}</span>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
 
           {/* OPENING LEAK RATE TABLE (Pre-computed Stockfish Telemetry) */}
           {telemetryDossier?.openingLeakRates?.length > 0 && (
