@@ -536,15 +536,37 @@ export default function App() {
 
   // AI Coaching State
   const [moveExplanation, setMoveExplanation] = useState('');
+  const [coachVisuals, setCoachVisuals] = useState({ arrows: [], highlights: [] });
   const [loadingMoveExplain, setLoadingMoveExplain] = useState(false);
   const [longTermReport, setLongTermReport] = useState('');
   const [loadingLongTerm, setLoadingLongTerm] = useState(false);
   const [toast, setToast] = useState('');
   const initialAutoSyncDone = useRef(false);
 
-  const notify = (msg) => {
-    setToast(msg);
-    setTimeout(() => setToast(''), 4000);
+  // Extract [[e2->e4]] arrows and [[f7]] square highlights from Gemini's reply,
+  // and return clean, human-readable text with zero ugly bracket tags.
+  const parseVisualCoachReply = (rawText) => {
+    const arrows = [];
+    const highlights = [];
+
+    const arrowRegex = /\[\[([a-h][1-8])\s*->\s*([a-h][1-8])\]\]/gi;
+    let m;
+    while ((m = arrowRegex.exec(rawText)) !== null) {
+      arrows.push({ from: m[1].toLowerCase(), to: m[2].toLowerCase() });
+    }
+
+    const sqRegex = /\[\[([a-h][1-8])\]\]/gi;
+    while ((m = sqRegex.exec(rawText)) !== null) {
+      highlights.push(m[1].toLowerCase());
+    }
+
+    const cleanText = rawText
+      .replace(/\[\[[a-h][1-8]\s*->\s*[a-h][1-8]\]\]/gi, '')
+      .replace(/\[\[[a-h][1-8]\]\]/gi, '')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+
+    return { cleanText, arrows, highlights };
   };
 
   // Persist compact PGN library in localStorage whenever games change
@@ -905,7 +927,12 @@ export default function App() {
           systemInstruction: {
             parts: [
               {
-                text: 'You are a visual-focused Chess Grandmaster coach. Keep explanations concise, structured with bullet points, and highlight concrete squares, diagonals, tactical motifs, and piece interactions.',
+                text: `You are a warm, visual-first chess coach speaking to a dyslexic student.
+STRICT RULES FOR READABILITY:
+1. NEVER write algebraic notation chains like "14...Nxd5 15.Bxf6" or "Rfe1". Avoid chess jargon codes completely.
+2. Speak in plain, everyday human English using piece names and board areas (e.g., "your queen", "the knight in the center", "your king's side").
+3. Keep sentences short. Use 3–4 crisp, well-spaced bullet points with bold takeaways.
+4. Append hidden visual tags at the end of bullets in exact format [[from->to]] for arrows (e.g. [[c4->f7]]) or [[sq]] for key squares (e.g. [[f7]]) so the app can paint them on the board.`,
               },
             ],
           },
@@ -925,6 +952,7 @@ export default function App() {
     if (!activeGame || !currentFrame) return;
     setLoadingMoveExplain(true);
     setMoveExplanation('');
+    setCoachVisuals({ arrows: [], highlights: [] });
     try {
       const moveHistory = activeGame.frames
         .slice(1, currentPly + 1)
@@ -932,28 +960,30 @@ export default function App() {
         .join(' ');
 
       const bestHint = currentFrame.bestMove
-        ? `Stockfish recommends ${currentFrame.bestMove.san} instead.`
+        ? `Stockfish recommends moving the piece on ${currentFrame.bestMove.from} to ${currentFrame.bestMove.to} instead.`
         : '';
 
       const evalDisplay =
         currentFrame.mate !== null
-          ? `Mate in ${Math.abs(currentFrame.mate)}`
-          : `${currentFrame.eval > 0 ? '+' : ''}${currentFrame.eval}`;
+          ? `Checkmate threat in ${Math.abs(currentFrame.mate)} moves`
+          : `${currentFrame.eval > 0 ? 'White is ahead' : 'Black is ahead'} (${currentFrame.eval})`;
 
-      const prompt = `Analyze this chess position for a visual learner:
-- White: ${activeGame.white} (${activeGame.whiteElo || '?'}) vs Black: ${activeGame.black} (${activeGame.blackElo || '?'})
-- FEN: ${currentFrame.fen}
-- Moves played up to this point: ${moveHistory || 'Starting position'}
-- Last move played: ${currentFrame.san} (Stockfish Eval: ${evalDisplay})
+      const prompt = `Explain this board position to a visual learner who dislikes chess notation:
+- White: ${activeGame.white} vs Black: ${activeGame.black}
+- Current board FEN: ${currentFrame.fen}
+- Move history context (DO NOT repeat these notation codes back to the student): ${moveHistory || 'Starting position'}
+- Who just moved: ${currentFrame.turn === 'w' ? 'White' : 'Black'} (Evaluation: ${evalDisplay})
 - ${bestHint}
 
-Please explain in 3–4 crisp bullet points:
-1. Why the last move (${currentFrame.san}) helps or hurts the position.
-2. Key squares, diagonals, or tactical motifs on the board right now.
-3. The concrete plan or best continuation from here.`;
+Write 3 short, friendly bullet points in plain everyday English (NO move codes like Nf6 or Qxd5!):
+• **What just happened:** Explain in simple words what the last move changed (e.g., "Your bishop moved out to attack the center, leaving your back rank slightly open").
+• **Watch out for:** Point out any undefended piece, pin, or threat on the board. Add [[square]] tags for danger squares.
+• **Your best idea now:** Describe the simplest visual plan or piece move in plain words, and include [[from->to]] so an arrow appears on the board.`;
 
       const reply = await callCoachAI(prompt);
-      setMoveExplanation(reply);
+      const parsed = parseVisualCoachReply(reply);
+      setMoveExplanation(parsed.cleanText);
+      setCoachVisuals({ arrows: parsed.arrows, highlights: parsed.highlights });
     } catch (err) {
       setMoveExplanation(`Coach connection error: ${err.message}`);
     } finally {
@@ -974,21 +1004,25 @@ Please explain in 3–4 crisp bullet points:
             .slice(1, 15)
             .map((f) => f.san)
             .join(' ');
-          return `Game ${i + 1} (${g.date}, ${g.timeClass}): ${g.white} vs ${g.black} | Result: ${g.result} | Opening: ${openingMoves}`;
+          return `Game ${i + 1} (${g.date}, ${g.timeClass}): ${g.white} vs ${g.black} | Result: ${g.result} | Moves: ${openingMoves}`;
         })
         .join('\n');
 
-      const prompt = `You are reviewing the ${sampleCount} most recent games (out of ${games.length} total downloaded) for player "${savedChessComUser || activeGame?.white || 'the student'}".
-Here are the game summaries and opening sequences:
+      const prompt = `You are coaching "${savedChessComUser || activeGame?.white || 'the student'}" after reviewing ${sampleCount} of their games.
+IMPORTANT: The student is dyslexic and finds algebraic chess notation (like "1. e4 e5 2. Nf3 Nc6" or "Bxf7+") unreadable and frustrating.
+DO NOT write any algebraic move notation in your response! Describe everything in warm, plain, everyday human English (e.g., "bringing your queen out too early", "forgetting to castle your king to safety", "leaving knights undefended on the edge").
+
+Game data to analyze:
 ${summaries}
 
-Provide a structured, honest long-term coaching report with:
-1. **Opening Repertoire & Early Tendencies** (what structures they reach as White vs Black and where trouble starts)
-2. **Recurring Tactical & Positional Blind Spots** (concrete patterns across these games)
-3. **3-Step Focused Training Plan** (actionable habits to practice this week)`;
+Write a clear, encouraging, easy-to-scan report with 3 short sections and bullet points:
+1. **Your Natural Strengths & Style** (what you already do well in your games)
+2. **The 2–3 Habits Costing You Games** (explain in plain human terms what keeps happening—no move codes!)
+3. **One Simple Visual Habit to Focus On Next Game** (an easy rule of thumb they can picture while playing)`;
 
       const reply = await callCoachAI(prompt);
-      setLongTermReport(reply);
+      const parsed = parseVisualCoachReply(reply);
+      setLongTermReport(parsed.cleanText);
     } catch (err) {
       setLongTermReport(`Error generating long-term report: ${err.message}`);
     } finally {
@@ -1244,6 +1278,7 @@ Provide a structured, honest long-term coaching report with:
                       setSelectedGameId(g.id);
                       setCurrentPly(0);
                       setMoveExplanation('');
+                      setCoachVisuals({ arrows: [], highlights: [] });
                     }}
                     className={`w-full text-left p-3 rounded-xl border transition cursor-pointer ${
                       isSelected
@@ -1302,6 +1337,7 @@ Provide a structured, honest long-term coaching report with:
                     const piece = currentFrame?.board[r][c] || '';
                     const isLastMove =
                       currentFrame?.from === sqName || currentFrame?.to === sqName;
+                    const isCoachHighlight = coachVisuals.highlights.includes(sqName);
 
                     return (
                       <div
@@ -1314,45 +1350,17 @@ Provide a structured, honest long-term coaching report with:
                           <div className="absolute inset-0 bg-[#F5F682]/55 pointer-events-none" />
                         )}
 
+                        {isCoachHighlight && (
+                          <div className="absolute inset-1 rounded-full border-4 border-[#D9534F] bg-[#D9534F]/25 pointer-events-none animate-pulse" />
+                        )}
+
                         {cIdx === 0 && (
                           <span
                             className={`absolute top-0.5 left-1 text-[10px] font-mono font-bold ${
                               isDark ? 'text-[#EBECD0]' : 'text-[#739552]'
                             }`}
-                          >
-                            {8 - r}
-                          </span>
-                        )}
-
-                        {rIdx === 7 && (
-                          <span
-                            className={`absolute bottom-0.5 right-1 text-[10px] font-mono font-bold ${
-                              isDark ? 'text-[#EBECD0]' : 'text-[#739552]'
-                            }`}
-                          >
-                            {String.fromCharCode(97 + c)}
-                          </span>
-                        )}
-
-                        {piece && (
-                          <span
-                            className={`relative z-10 text-4xl sm:text-[44px] leading-none drop-shadow-xs ${
-                              isWhitePiece(piece)
-                                ? 'text-white [text-shadow:0_1px_2px_rgba(0,0,0,0.75)]'
-                                : 'text-[#1C1B18]'
-                            }`}
-                          >
-                            {PIECE_UNICODE[piece]}
-                          </span>
-                        )}
-                      </div>
-                    );
-                  })
-                )}
-              </div>
-
-              {/* SVG Overlay for Stockfish Best-Move Arrow */}
-              {bestArrowStart && bestArrowEnd && (
+              {/* SVG Overlay for Stockfish (Green) & Coach Visual (Blue) Arrows */}
+              {(bestArrowStart || coachVisuals.arrows.length > 0) && (
                 <svg
                   viewBox="0 0 100 100"
                   className="absolute inset-0 w-full h-full pointer-events-none z-20"
@@ -1368,17 +1376,49 @@ Provide a structured, honest long-term coaching report with:
                     >
                       <polygon points="0 0, 4 2, 0 4" fill="#1B5E20" opacity="0.92" />
                     </marker>
+                    <marker
+                      id="coachArrowHead"
+                      markerWidth="4"
+                      markerHeight="4"
+                      refX="2.5"
+                      refY="2"
+                      orient="auto"
+                    >
+                      <polygon points="0 0, 4 2, 0 4" fill="#1D4ED8" opacity="0.92" />
+                    </marker>
                   </defs>
-                  <line
-                    x1={bestArrowStart.x}
-                    y1={bestArrowStart.y}
-                    x2={bestArrowEnd.x}
-                    y2={bestArrowEnd.y}
-                    stroke="#1B5E20"
-                    strokeWidth="1.9"
-                    strokeOpacity="0.9"
-                    markerEnd="url(#bestArrowHead)"
-                  />
+
+                  {bestArrowStart && bestArrowEnd && (
+                    <line
+                      x1={bestArrowStart.x}
+                      y1={bestArrowStart.y}
+                      x2={bestArrowEnd.x}
+                      y2={bestArrowEnd.y}
+                      stroke="#1B5E20"
+                      strokeWidth="1.9"
+                      strokeOpacity="0.9"
+                      markerEnd="url(#bestArrowHead)"
+                    />
+                  )}
+
+                  {coachVisuals.arrows.map((arr, idx) => {
+                    const s = getSquareCenterPct(arr.from);
+                    const e = getSquareCenterPct(arr.to);
+                    if (!s || !e) return null;
+                    return (
+                      <line
+                        key={`${arr.from}-${arr.to}-${idx}`}
+                        x1={s.x}
+                        y1={s.y}
+                        x2={e.x}
+                        y2={e.y}
+                        stroke="#1D4ED8"
+                        strokeWidth="1.9"
+                        strokeOpacity="0.88"
+                        markerEnd="url(#coachArrowHead)"
+                      />
+                    );
+                  })}
                 </svg>
               )}
             </div>
@@ -1479,6 +1519,7 @@ Provide a structured, honest long-term coaching report with:
                       onClick={() => {
                         setCurrentPly(frame.ply);
                         setMoveExplanation('');
+                        setCoachVisuals({ arrows: [], highlights: [] });
                       }}
                       className={`flex items-center justify-between px-2.5 py-1.5 rounded-lg text-left transition cursor-pointer ${
                         isActive
@@ -1544,9 +1585,9 @@ Provide a structured, honest long-term coaching report with:
                 </div>
               )}
 
-              <div className="text-xs text-[#2C2A25] leading-relaxed whitespace-pre-wrap max-h-56 overflow-y-auto bg-[#F5F2EB] p-3 rounded-xl border border-[#E5DFD2]">
+              <div className="text-[13px] text-[#1F1E1B] leading-7 tracking-[0.01em] whitespace-pre-wrap max-h-64 overflow-y-auto bg-[#F5F2EB] p-3.5 rounded-xl border border-[#E5DFD2]">
                 {moveExplanation ||
-                  'Run "Stockfish Scan" to flag blunders and draw best-move arrows, or click "Explain Position" on any move for Gemini coaching.'}
+                  'Click "Explain Position" on any move for a plain-English visual breakdown—your coach will highlight danger squares and draw arrows directly on the board.'}
               </div>
             </div>
           </section>
@@ -1589,9 +1630,9 @@ Provide a structured, honest long-term coaching report with:
               </button>
             </div>
 
-            <div className="mt-6 text-sm text-[#1F1E1B] leading-relaxed whitespace-pre-wrap bg-[#F5F2EB] p-5 rounded-xl border border-[#E5DFD2] min-h-[260px]">
+            <div className="mt-6 text-[15px] text-[#1F1E1B] leading-8 tracking-[0.01em] whitespace-pre-wrap bg-[#F5F2EB] p-6 rounded-xl border border-[#E5DFD2] min-h-[260px]">
               {longTermReport ||
-                'Click "Run Long-Term Scan" to have Gemini analyze your downloaded Chess.com games for recurring opening tendencies and tactical blind spots.'}
+                'Click "Run Long-Term Scan" to get a plain-English coaching breakdown of your habits across your downloaded games—no confusing chess notation.'}
             </div>
           </div>
         </main>
