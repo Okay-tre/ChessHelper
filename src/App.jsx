@@ -12,6 +12,9 @@ import {
   doc,
   setDoc,
   getDoc,
+  collection,
+  getDocs,
+  writeBatch,
 } from 'firebase/firestore';
 import {
   ChevronLeft,
@@ -32,6 +35,9 @@ import {
   LogOut,
   ShieldCheck,
   Cpu,
+  Cloud,
+  ArrowUpRight,
+  AlertTriangle,
 } from 'lucide-react';
 
 // ============================================================================
@@ -52,7 +58,7 @@ const googleProvider = new GoogleAuthProvider();
 const DEFAULT_WORKER_URL = 'https://chesshelper-coach.patteri6907.workers.dev';
 
 // ============================================================================
-// CHESS ENGINE, FEN GENERATOR & BOARD LOGIC
+// CHESS ENGINE, FEN PARSER/GENERATOR & OPENING DETECTOR
 // ============================================================================
 const INITIAL_BOARD = [
   ['r', 'n', 'b', 'q', 'k', 'b', 'n', 'r'],
@@ -121,6 +127,51 @@ function boardToFen(board, isWhiteTurn, castlingRights = 'KQkq', moveNum = 1) {
     return str;
   });
   return `${rows.join('/')} ${isWhiteTurn ? 'w' : 'b'} ${castlingRights || '-'} - 0 ${moveNum}`;
+}
+
+function fenToBoard(fen) {
+  if (!fen) return cloneBoard(INITIAL_BOARD);
+  const placement = fen.split(' ')[0];
+  const rows = placement.split('/');
+  if (rows.length !== 8) return cloneBoard(INITIAL_BOARD);
+  return rows.map((rowStr) => {
+    const row = [];
+    for (const ch of rowStr) {
+      if (/\d/.test(ch)) {
+        const count = parseInt(ch, 10);
+        for (let i = 0; i < count; i++) row.push('');
+      } else {
+        row.push(ch);
+      }
+    }
+    while (row.length < 8) row.push('');
+    return row.slice(0, 8);
+  });
+}
+
+function detectOpeningName(headers, tokens) {
+  if (headers.ECOUrl) {
+    const slug = headers.ECOUrl.split('/').pop() || '';
+    if (slug) {
+      return slug.replace(/-\d.*$/, '').replace(/-/g, ' ');
+    }
+  }
+  if (headers.Opening) return headers.Opening;
+
+  const seq = tokens.slice(0, 6).join(' ');
+  if (seq.startsWith('e4 c6')) return 'Caro-Kann Defense';
+  if (seq.startsWith('e4 c5')) return 'Sicilian Defense';
+  if (seq.startsWith('e4 e6')) return 'French Defense';
+  if (seq.startsWith('e4 d5')) return 'Scandinavian Defense';
+  if (seq.startsWith('e4 e5 Nf3 Nc6 Bc4')) return 'Italian Game';
+  if (seq.startsWith('e4 e5 Nf3 Nc6 Bb5')) return 'Ruy Lopez';
+  if (seq.startsWith('e4 e5')) return 'Open Game (1.e4 e5)';
+  if (seq.startsWith('d4 d5 Bf4') || seq.startsWith('d4 Nf6 Bf4')) return 'London System';
+  if (seq.startsWith('d4 d5 c4')) return "Queen's Gambit";
+  if (seq.startsWith('d4 Nf6 c4 g6')) return "King's Indian Defense";
+  if (seq.startsWith('d4')) return 'Queen Pawn Opening';
+  if (seq.startsWith('c4')) return 'English Opening';
+  return headers.ECO ? `ECO ${headers.ECO}` : 'Unclassified Opening';
 }
 
 function canPieceReach(board, fromR, fromC, toR, toC, piece, isCapture) {
@@ -301,6 +352,12 @@ function findSuggestedBestMoveHeuristic(board, isWhiteTurn) {
   return bestMove;
 }
 
+function makeSafeDocId(rawKey) {
+  return btoa(unescape(encodeURIComponent(rawKey)))
+    .replace(/[^a-zA-Z0-9]/g, '')
+    .slice(0, 64);
+}
+
 function parseSinglePgn(rawPgn, index = 0, extraMeta = {}) {
   const headers = {};
   const headerRegex = /\[(\w+)\s+"([^"]*)"\]/g;
@@ -318,6 +375,7 @@ function parseSinglePgn(rawPgn, index = 0, extraMeta = {}) {
     .trim();
 
   const tokens = body.split(/\s+/).filter((t) => t && !['1-0', '0-1', '1/2-1/2', '*'].includes(t));
+  const openingName = detectOpeningName(headers, tokens);
 
   let board = cloneBoard(INITIAL_BOARD);
   let castling = 'KQkq';
@@ -359,13 +417,20 @@ function parseSinglePgn(rawPgn, index = 0, extraMeta = {}) {
     });
   });
 
-  const uniqueUrl = extraMeta.url || headers.Link || headers.Site + '-' + headers.Date + '-' + headers.White + '-' + headers.Black + '-' + tokens.slice(0, 6).join('');
+  const uniqueUrl =
+    extraMeta.url ||
+    headers.Link ||
+    `${headers.Site || 'Chess'}-${headers.Date || ''}-${headers.White || ''}-${headers.Black || ''}-${tokens.slice(0, 8).join('')}`;
+
+  const docId = makeSafeDocId(uniqueUrl || `game-${index}-${Date.now()}`);
 
   return {
-    id: extraMeta.url || `game-${Date.now()}-${index}-${Math.random().toString(36).slice(2, 6)}`,
+    id: docId,
     uniqueKey: uniqueUrl,
+    gameUrl: extraMeta.url || headers.Link || uniqueUrl,
     endTime: extraMeta.end_time || 0,
     timeClass: extraMeta.time_class || headers.TimeControl || '',
+    opening: openingName,
     white: headers.White || 'White Player',
     black: headers.Black || 'Black Player',
     whiteElo: headers.WhiteElo || '',
@@ -422,7 +487,7 @@ async function createStockfishWorker() {
   }
 }
 
-function evaluatePositionWithStockfish(worker, fen, isWhiteToMove, depth = 11) {
+function evaluatePositionWithStockfish(worker, fen, isWhiteToMove, depth = 9) {
   return new Promise((resolve) => {
     let bestMoveUci = null;
     let scoreCp = 0;
@@ -431,7 +496,7 @@ function evaluatePositionWithStockfish(worker, fen, isWhiteToMove, depth = 11) {
     const timeout = setTimeout(() => {
       worker.removeEventListener('message', onMsg);
       resolve({ bestMoveUci, evalWhite: scoreCp / 100, mate: mateIn });
-    }, 2500);
+    }, 2000);
 
     const onMsg = (e) => {
       const line = String(e.data);
@@ -462,10 +527,16 @@ function evaluatePositionWithStockfish(worker, fen, isWhiteToMove, depth = 11) {
     };
 
     worker.addEventListener('message', onMsg);
-    worker.postMessage('ucinewgame');
     worker.postMessage(`position fen ${fen}`);
     worker.postMessage(`go depth ${depth}`);
   });
+}
+
+function getGamePhase(ply, totalPlies) {
+  const moveNum = Math.ceil(ply / 2);
+  if (moveNum <= 10) return 'Opening';
+  if (ply >= totalPlies - 14 && totalPlies > 30) return 'Endgame';
+  return 'Middlegame';
 }
 
 // ============================================================================
@@ -477,20 +548,19 @@ export default function App() {
   const [authLoading, setAuthLoading] = useState(true);
   const [authError, setAuthError] = useState('');
 
-  // Saved Chess.com Username & Auto-Sync State
+  // Cloud & Local Sync State
   const [savedChessComUser, setSavedChessComUser] = useState(
     () => localStorage.getItem('ch_chesscom_user') || ''
   );
   const [usernameInput, setUsernameInput] = useState(
     () => localStorage.getItem('ch_chesscom_user') || ''
   );
+  const [loadingCloudLibrary, setLoadingCloudLibrary] = useState(false);
+  const [cloudStatus, setCloudStatus] = useState('Local');
   const [syncingGames, setSyncingGames] = useState(false);
   const [syncProgress, setSyncProgress] = useState('');
-  const [lastSyncedAt, setLastSyncedAt] = useState(
-    () => localStorage.getItem('ch_last_synced') || ''
-  );
 
-  // Games Library (Persisted in localStorage so all downloaded games stay ready)
+  // Games Library
   const [games, setGames] = useState(() => {
     try {
       const saved = localStorage.getItem('ch_games_library');
@@ -517,8 +587,11 @@ export default function App() {
   const [flipped, setFlipped] = useState(false);
   const [gameFilter, setGameFilter] = useState('');
 
+  // Custom FEN override when user clicks a Coaching Insight Card
+  const [inspectedCard, setInspectedCard] = useState(null);
+
   // Stockfish Analysis Progress
-  const [analyzingProgress, setAnalyzingProgress] = useState(null); // { current, total } | null
+  const [analyzingProgress, setAnalyzingProgress] = useState(null);
 
   // Navigation & Modals
   const [activeTab, setActiveTab] = useState('review');
@@ -534,45 +607,25 @@ export default function App() {
     () => localStorage.getItem('ch_gemini_key') || ''
   );
 
-  // AI Coaching State
+  // AI Coaching State (Structured JSON Cards + Telemetry Dossier)
   const [moveExplanation, setMoveExplanation] = useState('');
-  const [coachVisuals, setCoachVisuals] = useState({ arrows: [], highlights: [] });
   const [loadingMoveExplain, setLoadingMoveExplain] = useState(false);
-  const [longTermReport, setLongTermReport] = useState('');
+  const [telemetryDossier, setTelemetryDossier] = useState(null);
+  const [insightCards, setInsightCards] = useState([]);
+  const [insightError, setInsightError] = useState('');
+  const [batchScanStatus, setBatchScanStatus] = useState('');
   const [loadingLongTerm, setLoadingLongTerm] = useState(false);
   const [toast, setToast] = useState('');
-  const initialAutoSyncDone = useRef(false);
+  const bootHydrationDone = useRef(false);
 
-  // Extract [[e2->e4]] arrows and [[f7]] square highlights from Gemini's reply,
-  // and return clean, human-readable text with zero ugly bracket tags.
-  const parseVisualCoachReply = (rawText) => {
-    const arrows = [];
-    const highlights = [];
-
-    const arrowRegex = /\[\[([a-h][1-8])\s*->\s*([a-h][1-8])\]\]/gi;
-    let m;
-    while ((m = arrowRegex.exec(rawText)) !== null) {
-      arrows.push({ from: m[1].toLowerCase(), to: m[2].toLowerCase() });
-    }
-
-    const sqRegex = /\[\[([a-h][1-8])\]\]/gi;
-    while ((m = sqRegex.exec(rawText)) !== null) {
-      highlights.push(m[1].toLowerCase());
-    }
-
-    const cleanText = rawText
-      .replace(/\[\[[a-h][1-8]\s*->\s*[a-h][1-8]\]\]/gi, '')
-      .replace(/\[\[[a-h][1-8]\]\]/gi, '')
-      .replace(/\s{2,}/g, ' ')
-      .trim();
-
-    return { cleanText, arrows, highlights };
+  const notify = (msg) => {
+    setToast(msg);
+    setTimeout(() => setToast(''), 4000);
   };
 
-  // Persist compact PGN library in localStorage whenever games change
   useEffect(() => {
     try {
-      const compact = games.slice(0, 250).map((g) => ({
+      const compact = games.slice(0, 400).map((g) => ({
         uniqueKey: g.uniqueKey,
         endTime: g.endTime,
         timeClass: g.timeClass,
@@ -580,7 +633,7 @@ export default function App() {
       }));
       localStorage.setItem('ch_games_library', JSON.stringify(compact));
     } catch (e) {
-      console.warn('Storage quota reached:', e);
+      console.warn('Local cache quota reached:', e);
     }
   }, [games]);
 
@@ -592,41 +645,98 @@ export default function App() {
     localStorage.setItem('ch_gemini_key', directGeminiKey);
   }, [directGeminiKey]);
 
-  // Listen to Firebase Auth & Load Saved Profile from Firestore
+  const saveGamesToFirestore = async (currentUser, gameObjects) => {
+    if (!currentUser || gameObjects.length === 0) return;
+    try {
+      for (let i = 0; i < gameObjects.length; i += 400) {
+        const slice = gameObjects.slice(i, i + 400);
+        const batch = writeBatch(db);
+        for (const g of slice) {
+          const ref = doc(db, 'users', currentUser.uid, 'games', g.id);
+          batch.set(
+            ref,
+            {
+              uniqueKey: g.uniqueKey,
+              endTime: g.endTime || 0,
+              timeClass: g.timeClass || '',
+              pgn: g.pgn,
+            },
+            { merge: true }
+          );
+        }
+        await batch.commit();
+      }
+      setCloudStatus('Firestore Synced');
+    } catch (err) {
+      console.warn('Firestore save warning:', err);
+      setCloudStatus('Local Only');
+    }
+  };
+
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (currentUser) => {
       setUser(currentUser);
       setAuthLoading(false);
 
-      if (currentUser) {
+      if (currentUser && !bootHydrationDone.current) {
+        bootHydrationDone.current = true;
+        setLoadingCloudLibrary(true);
         try {
-          const userDocRef = doc(db, 'users', currentUser.uid);
-          const snap = await getDoc(userDocRef);
-          if (snap.exists()) {
-            const data = snap.data();
-            if (data.chessComUsername && !savedChessComUser) {
-              setSavedChessComUser(data.chessComUsername);
-              setUsernameInput(data.chessComUsername);
-              localStorage.setItem('ch_chesscom_user', data.chessComUsername);
+          const profileRef = doc(db, 'users', currentUser.uid);
+          const profileSnap = await getDoc(profileRef);
+          let resolvedUsername = savedChessComUser;
+
+          if (profileSnap.exists()) {
+            const pData = profileSnap.data();
+            if (pData.chessComUsername) {
+              resolvedUsername = pData.chessComUsername;
+              setSavedChessComUser(resolvedUsername);
+              setUsernameInput(resolvedUsername);
+              localStorage.setItem('ch_chesscom_user', resolvedUsername);
             }
           }
+
+          const gamesColRef = collection(db, 'users', currentUser.uid, 'games');
+          const gamesSnap = await getDocs(gamesColRef);
+          const cloudGames = [];
+          gamesSnap.forEach((docSnap) => {
+            const d = docSnap.data();
+            if (d.pgn) {
+              cloudGames.push(
+                parseSinglePgn(d.pgn, cloudGames.length, {
+                  url: d.uniqueKey || docSnap.id,
+                  end_time: d.endTime || 0,
+                  time_class: d.timeClass || '',
+                })
+              );
+            }
+          });
+
+          let mergedGames = [...games];
+          if (cloudGames.length > 0) {
+            const byKey = new Map();
+            [...cloudGames, ...mergedGames].forEach((g) => byKey.set(g.uniqueKey, g));
+            mergedGames = Array.from(byKey.values()).sort(
+              (a, b) => (b.endTime || 0) - (a.endTime || 0)
+            );
+            setGames(mergedGames);
+            setCloudStatus('Firestore Synced');
+          }
+
+          if (resolvedUsername) {
+            await syncAllChessComGames(resolvedUsername, true, currentUser, mergedGames);
+          }
         } catch (err) {
-          console.warn('Firestore profile read skipped:', err);
+          console.warn('Firestore load error:', err);
+          setCloudStatus('Local Cache');
+        } finally {
+          setLoadingCloudLibrary(false);
         }
       }
     });
     return () => unsub();
   }, []);
 
-  // Auto-sync newer Chess.com games on startup once signed in
-  useEffect(() => {
-    if (user && savedChessComUser && !initialAutoSyncDone.current) {
-      initialAutoSyncDone.current = true;
-      syncAllChessComGames(savedChessComUser, true);
-    }
-  }, [user, savedChessComUser]);
-
-  // Select first game automatically when games load
   useEffect(() => {
     if (!selectedGameId && games.length > 0) {
       setSelectedGameId(games[0].id);
@@ -640,6 +750,7 @@ export default function App() {
       (g) =>
         g.white.toLowerCase().includes(q) ||
         g.black.toLowerCase().includes(q) ||
+        g.opening.toLowerCase().includes(q) ||
         g.date.includes(q) ||
         g.result.includes(q)
     );
@@ -650,7 +761,6 @@ export default function App() {
     [games, selectedGameId]
   );
 
-  // Auto-flip board so user is always at the bottom
   useEffect(() => {
     if (activeGame && savedChessComUser) {
       const isBlack =
@@ -665,14 +775,23 @@ export default function App() {
     return activeGame.frames[safePly];
   }, [activeGame, currentPly]);
 
-  // Keyboard Arrow Navigation
+  // Active board matrix (either from current move frame, or overridden by clicked Insight Card FEN)
+  const displayedBoard = useMemo(() => {
+    if (inspectedCard?.fen) {
+      return fenToBoard(inspectedCard.fen);
+    }
+    return currentFrame?.board || INITIAL_BOARD;
+  }, [inspectedCard, currentFrame]);
+
   useEffect(() => {
     const handleKeyDown = (e) => {
       if (showImportModal || showSettingsModal || !activeGame) return;
       if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
       if (e.key === 'ArrowRight') {
+        setInspectedCard(null);
         setCurrentPly((p) => Math.min(activeGame.frames.length - 1, p + 1));
       } else if (e.key === 'ArrowLeft') {
+        setInspectedCard(null);
         setCurrentPly((p) => Math.max(0, p - 1));
       }
     };
@@ -680,7 +799,6 @@ export default function App() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [activeGame, showImportModal, showSettingsModal]);
 
-  // Sign In / Sign Out
   const handleGoogleSignIn = async () => {
     setAuthError('');
     try {
@@ -695,17 +813,25 @@ export default function App() {
   };
 
   // ==========================================================================
-  // FULL CHESS.COM ARCHIVE DOWNLOAD + INCREMENTAL UPDATE
+  // FULL CHESS.COM ARCHIVE DOWNLOAD + FIRESTORE PERSISTENCE
   // ==========================================================================
-  const syncAllChessComGames = async (targetUsername, isSilentBackground = false) => {
+  const syncAllChessComGames = async (
+    targetUsername,
+    isSilentBackground = false,
+    overrideUser = null,
+    overrideExistingGames = null
+  ) => {
     const cleanUser = (targetUsername || usernameInput).trim().toLowerCase();
+    const activeAuthUser = overrideUser || user;
+    const baseLibrary = overrideExistingGames || games;
+
     if (!cleanUser) {
       notify('Enter your Chess.com username first.');
       return;
     }
 
     setSyncingGames(true);
-    setSyncProgress('Checking Chess.com archives…');
+    setSyncProgress('Fetching Chess.com monthly archives…');
 
     try {
       const archivesRes = await fetch(
@@ -714,31 +840,29 @@ export default function App() {
       if (!archivesRes.ok) throw new Error(`Chess.com user "${cleanUser}" not found.`);
 
       const archivesData = await archivesRes.json();
-      const archiveUrls = (archivesData.archives || []).slice().reverse(); // Newest months first
+      const archiveUrls = (archivesData.archives || []).slice().reverse();
       if (archiveUrls.length === 0) throw new Error('No games found on Chess.com.');
 
-      // Save username persistently
       setSavedChessComUser(cleanUser);
       setUsernameInput(cleanUser);
       localStorage.setItem('ch_chesscom_user', cleanUser);
 
-      if (user) {
+      if (activeAuthUser) {
         setDoc(
-          doc(db, 'users', user.uid),
+          doc(db, 'users', activeAuthUser.uid),
           { chessComUsername: cleanUser, updatedAt: new Date().toISOString() },
           { merge: true }
         ).catch(() => {});
       }
 
-      const existingKeys = new Set(games.map((g) => g.uniqueKey));
+      const existingKeys = new Set(baseLibrary.map((g) => g.uniqueKey));
       const newlyFetched = [];
       let hitAlreadySyncedMonth = false;
 
-      // Loop through ALL monthly archives (newest -> oldest), stopping early if we hit already-synced games during incremental updates
       for (let i = 0; i < archiveUrls.length; i++) {
         const url = archiveUrls[i];
         const monthLabel = url.split('/').slice(-2).join('/');
-        setSyncProgress(`Scanning ${monthLabel} (${i + 1}/${archiveUrls.length})…`);
+        setSyncProgress(`Archive ${monthLabel} (${i + 1}/${archiveUrls.length})…`);
 
         const monthRes = await fetch(url);
         if (!monthRes.ok) continue;
@@ -765,28 +889,33 @@ export default function App() {
           newInThisMonth++;
         }
 
-        // If doing an incremental sync and we caught up to previously downloaded games, stop fetching older months
         if (hitAlreadySyncedMonth && newInThisMonth === 0) {
           break;
         }
       }
 
-      const nowStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-      setLastSyncedAt(nowStr);
-      localStorage.setItem('ch_last_synced', nowStr);
-
       if (newlyFetched.length > 0) {
-        setGames((prev) => {
-          const combined = [...newlyFetched, ...prev];
-          combined.sort((a, b) => (b.endTime || 0) - (a.endTime || 0));
-          return combined;
-        });
-        if (!selectedGameId) {
-          setSelectedGameId(newlyFetched[0].id);
+        const combined = [...newlyFetched, ...baseLibrary].sort(
+          (a, b) => (b.endTime || 0) - (a.endTime || 0)
+        );
+        setGames(combined);
+        if (!selectedGameId && combined.length > 0) {
+          setSelectedGameId(combined[0].id);
         }
-        notify(`Downloaded ${newlyFetched.length} new game(s) for ${cleanUser}!`);
-      } else if (!isSilentBackground) {
-        notify(`Library is already up to date (${games.length} games).`);
+
+        if (activeAuthUser) {
+          setSyncProgress(`Saving ${newlyFetched.length} games to Firebase…`);
+          await saveGamesToFirestore(activeAuthUser, newlyFetched);
+        }
+
+        notify(`Synced ${newlyFetched.length} new game(s) (${combined.length} total)!`);
+      } else {
+        if (activeAuthUser && baseLibrary.length > 0 && !isSilentBackground) {
+          await saveGamesToFirestore(activeAuthUser, baseLibrary);
+        }
+        if (!isSilentBackground) {
+          notify(`All ${baseLibrary.length} games are up to date.`);
+        }
       }
 
       setShowImportModal(false);
@@ -801,12 +930,13 @@ export default function App() {
   };
 
   // ==========================================================================
-  // STOCKFISH REAL ENGINE ANALYSIS (Move-by-Move + Best Move Arrows)
+  // SINGLE-GAME STOCKFISH ENGINE SCAN
   // ==========================================================================
   const analyzeActiveGameWithStockfish = async () => {
     if (!activeGame || analyzingProgress) return;
     const totalFrames = activeGame.frames.length;
     setAnalyzingProgress({ current: 0, total: totalFrames - 1 });
+    setInspectedCard(null);
 
     const sfWorker = await createStockfishWorker();
     const updatedFrames = [...activeGame.frames];
@@ -814,7 +944,6 @@ export default function App() {
     let mistakes = 0;
 
     try {
-      // First pass: evaluate positions with Stockfish (or heuristic fallback)
       for (let idx = 0; idx < totalFrames; idx++) {
         const frame = updatedFrames[idx];
         const isWhiteToMove = idx % 2 === 0;
@@ -832,7 +961,6 @@ export default function App() {
         }
       }
 
-      // Second pass: compare each move against the position before it
       for (let idx = 1; idx < totalFrames; idx++) {
         const prevFrame = updatedFrames[idx - 1];
         const currFrame = updatedFrames[idx];
@@ -858,11 +986,7 @@ export default function App() {
           if (prevFrame.engineBestUci) {
             const from = prevFrame.engineBestUci.slice(0, 2);
             const to = prevFrame.engineBestUci.slice(2, 4);
-            bestMove = {
-              from,
-              to,
-              san: `${from}→${to}`,
-            };
+            bestMove = { from, to, san: `${from}→${to}` };
           } else {
             bestMove = findSuggestedBestMoveHeuristic(prevFrame.board, isWhiteMove);
           }
@@ -896,9 +1020,173 @@ export default function App() {
   };
 
   // ==========================================================================
+  // MULTI-GAME STOCKFISH TELEMETRY AGGREGATOR (LAST 15 GAMES)
+  // ==========================================================================
+  const buildStockfishTelemetryDossier = async (targetGames) => {
+    const sfWorker = await createStockfishWorker();
+    const playerLower = (savedChessComUser || '').toLowerCase();
+
+    const openingStats = {};
+    const allUserBlunders = [];
+    const recurringTacticalMisses = [];
+
+    try {
+      for (let gIdx = 0; gIdx < targetGames.length; gIdx++) {
+        const game = targetGames[gIdx];
+        setBatchScanStatus(
+          `Stockfish evaluating game ${gIdx + 1}/${targetGames.length} (${game.opening})…`
+        );
+
+        const userIsBlack =
+          playerLower && game.black.toLowerCase() === playerLower;
+        const userColor = userIsBlack ? 'b' : 'w';
+
+        // Determine W/L/D for user
+        let outcome = 'draw';
+        if (game.result === '1-0') outcome = userColor === 'w' ? 'win' : 'loss';
+        else if (game.result === '0-1') outcome = userColor === 'b' ? 'win' : 'loss';
+
+        const openingKey = `${game.opening} (${userColor === 'w' ? 'White' : 'Black'})`;
+        if (!openingStats[openingKey]) {
+          openingStats[openingKey] = {
+            opening: game.opening,
+            color: userColor === 'w' ? 'White' : 'Black',
+            games: 0,
+            wins: 0,
+            losses: 0,
+            draws: 0,
+            openingCpLossSum: 0,
+            openingMoveCount: 0,
+          };
+        }
+        openingStats[openingKey].games += 1;
+        if (outcome === 'win') openingStats[openingKey].wins += 1;
+        else if (outcome === 'loss') openingStats[openingKey].losses += 1;
+        else openingStats[openingKey].draws += 1;
+
+        // Evaluate up to ply 50 (25 full moves) per game with Stockfish
+        const maxPly = Math.min(game.frames.length - 1, 50);
+        const evals = new Array(maxPly + 1);
+
+        for (let ply = 0; ply <= maxPly; ply++) {
+          const frame = game.frames[ply];
+          const isWhiteToMove = ply % 2 === 0;
+          if (sfWorker) {
+            const res = await evaluatePositionWithStockfish(sfWorker, frame.fen, isWhiteToMove, 8);
+            evals[ply] = {
+              evalWhite: res.evalWhite,
+              bestMoveUci: res.bestMoveUci,
+            };
+          } else {
+            const hBest = findSuggestedBestMoveHeuristic(frame.board, isWhiteToMove);
+            evals[ply] = {
+              evalWhite: frame.eval,
+              bestMoveUci: hBest ? `${hBest.from}${hBest.to}` : null,
+            };
+          }
+        }
+
+        // Analyze user moves in this game
+        for (let ply = 1; ply <= maxPly; ply++) {
+          const currFrame = game.frames[ply];
+          if (currFrame.turn !== userColor) continue;
+
+          const prevFrame = game.frames[ply - 1];
+          const prevEvalWhite = evals[ply - 1].evalWhite;
+          const currEvalWhite = evals[ply].evalWhite;
+
+          // Positive drop means the user lost advantage
+          const userEvalBefore = userColor === 'w' ? prevEvalWhite : -prevEvalWhite;
+          const userEvalAfter = userColor === 'w' ? currEvalWhite : -currEvalWhite;
+          const evalDrop = Math.round((userEvalBefore - userEvalAfter) * 100) / 100;
+          const cpLoss = Math.max(0, Math.round(evalDrop * 100));
+
+          const fullMoveNumber = Math.ceil(ply / 2);
+          const phase = getGamePhase(ply, game.frames.length - 1);
+
+          // Track Opening Leak Rate (first 10 moves)
+          if (fullMoveNumber <= 10) {
+            openingStats[openingKey].openingCpLossSum += cpLoss;
+            openingStats[openingKey].openingMoveCount += 1;
+          }
+
+          const bestUci = evals[ply - 1].bestMoveUci || '';
+          const bestFrom = bestUci.slice(0, 2);
+          const bestTo = bestUci.slice(2, 4);
+
+          // Flag major blunders & tactical misses (eval drop > 2.0)
+          if (evalDrop >= 2.0) {
+            const record = {
+              gameId: game.id,
+              gameUrl: game.gameUrl,
+              opponent: userColor === 'w' ? game.black : game.white,
+              userColor: userColor === 'w' ? 'White' : 'Black',
+              opening: game.opening,
+              phase,
+              moveNumber: fullMoveNumber,
+              ply,
+              fenBeforeMove: prevFrame.fen,
+              badMoveSan: currFrame.san,
+              badMoveFrom: currFrame.from || '',
+              badMoveTo: currFrame.to || '',
+              bestMoveUci: bestUci,
+              bestMoveFrom: bestFrom,
+              bestMoveTo: bestTo,
+              evalBefore: `${userEvalBefore >= 0 ? '+' : ''}${userEvalBefore.toFixed(1)}`,
+              evalAfter: `${userEvalAfter >= 0 ? '+' : ''}${userEvalAfter.toFixed(1)}`,
+              evalDrop: evalDrop.toFixed(1),
+            };
+
+            allUserBlunders.push(record);
+
+            // Missed winning tactic if user had a clear advantage (+1.5 or better) and blew it
+            if (userEvalBefore >= 1.5) {
+              recurringTacticalMisses.push(record);
+            }
+          }
+        }
+      }
+    } finally {
+      if (sfWorker) sfWorker.terminate();
+    }
+
+    const openingLeakSummary = Object.values(openingStats).map((o) => ({
+      opening: o.opening,
+      color: o.color,
+      gamesPlayed: o.games,
+      winLossDraw: `${o.wins}W-${o.losses}L-${o.draws}D`,
+      winRatePct: Math.round((o.wins / Math.max(1, o.games)) * 100),
+      avgCentipawnLossFirst10Moves:
+        o.openingMoveCount > 0 ? Math.round(o.openingCpLossSum / o.openingMoveCount) : 0,
+    }));
+
+    // Sort blunders by largest eval drop
+    allUserBlunders.sort((a, b) => parseFloat(b.evalDrop) - parseFloat(a.evalDrop));
+
+    return {
+      gamesAnalyzed: targetGames.length,
+      player: savedChessComUser || 'User',
+      openingLeakRates: openingLeakSummary,
+      topWorstBlunders: allUserBlunders.slice(0, 5),
+      missedWinningTactics: recurringTacticalMisses.slice(0, 4),
+    };
+  };
+
+  // ==========================================================================
   // GEMINI COACH CALLER (Authenticated Cloudflare Worker + Direct Fallback)
   // ==========================================================================
-  const callCoachAI = async (prompt) => {
+  const callCoachAI = async (prompt, requireJson = false) => {
+    const directSystemPrompt = [
+      'You are a direct, analytical chess coach. Zero cheerleading, zero horoscope flattery, zero patronizing metaphors.',
+      'Base every statement strictly on Stockfish evaluation drops, centipawn loss numbers, and concrete board geometry.',
+      'Explain tactical refutations and piece interactions clearly in plain, accessible English without long notation chains.',
+      requireJson
+        ? 'CRITICAL: Output ONLY a valid raw JSON array. Do not include markdown code fences (```json), greetings, or trailing commentary.'
+        : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
     if (workerEndpoint.trim()) {
       const idToken = user ? await user.getIdToken(true) : '';
       const res = await fetch(workerEndpoint.trim(), {
@@ -925,16 +1213,7 @@ export default function App() {
         body: JSON.stringify({
           contents: [{ parts: [{ text: prompt }] }],
           systemInstruction: {
-            parts: [
-              {
-                text: `You are a warm, visual-first chess coach speaking to a dyslexic student.
-STRICT RULES FOR READABILITY:
-1. NEVER write algebraic notation chains like "14...Nxd5 15.Bxf6" or "Rfe1". Avoid chess jargon codes completely.
-2. Speak in plain, everyday human English using piece names and board areas (e.g., "your queen", "the knight in the center", "your king's side").
-3. Keep sentences short. Use 3–4 crisp, well-spaced bullet points with bold takeaways.
-4. Append hidden visual tags at the end of bullets in exact format [[from->to]] for arrows (e.g. [[c4->f7]]) or [[sq]] for key squares (e.g. [[f7]]) so the app can paint them on the board.`,
-              },
-            ],
+            parts: [{ text: directSystemPrompt }],
           },
         }),
       });
@@ -942,7 +1221,7 @@ STRICT RULES FOR READABILITY:
       if (!res.ok) {
         throw new Error(data.error?.message || 'Direct Gemini API call failed.');
       }
-      return data?.candidates?.[0]?.content?.parts?.[0]?.text || 'No response generated.';
+      return data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
     }
 
     throw new Error('No Cloudflare Worker URL or Gemini API Key configured.');
@@ -952,38 +1231,29 @@ STRICT RULES FOR READABILITY:
     if (!activeGame || !currentFrame) return;
     setLoadingMoveExplain(true);
     setMoveExplanation('');
-    setCoachVisuals({ arrows: [], highlights: [] });
     try {
-      const moveHistory = activeGame.frames
-        .slice(1, currentPly + 1)
-        .map((f, i) => (i % 2 === 0 ? `${Math.floor(i / 2) + 1}. ${f.san}` : f.san))
-        .join(' ');
-
       const bestHint = currentFrame.bestMove
-        ? `Stockfish recommends moving the piece on ${currentFrame.bestMove.from} to ${currentFrame.bestMove.to} instead.`
+        ? `Stockfish recommends ${currentFrame.bestMove.san} instead.`
         : '';
 
       const evalDisplay =
         currentFrame.mate !== null
-          ? `Checkmate threat in ${Math.abs(currentFrame.mate)} moves`
-          : `${currentFrame.eval > 0 ? 'White is ahead' : 'Black is ahead'} (${currentFrame.eval})`;
+          ? `Mate in ${Math.abs(currentFrame.mate)}`
+          : `${currentFrame.eval > 0 ? '+' : ''}${currentFrame.eval}`;
 
-      const prompt = `Explain this board position to a visual learner who dislikes chess notation:
-- White: ${activeGame.white} vs Black: ${activeGame.black}
-- Current board FEN: ${currentFrame.fen}
-- Move history context (DO NOT repeat these notation codes back to the student): ${moveHistory || 'Starting position'}
-- Who just moved: ${currentFrame.turn === 'w' ? 'White' : 'Black'} (Evaluation: ${evalDisplay})
+      const prompt = `Analyze this exact chess position directly and concisely (no flattery, no cheerleading):
+- Board FEN: ${currentFrame.fen}
+- Move just played: ${currentFrame.san} by ${currentFrame.turn === 'w' ? 'White' : 'Black'}
+- Stockfish evaluation: ${evalDisplay}
 - ${bestHint}
 
-Write 3 short, friendly bullet points in plain everyday English (NO move codes like Nf6 or Qxd5!):
-• **What just happened:** Explain in simple words what the last move changed (e.g., "Your bishop moved out to attack the center, leaving your back rank slightly open").
-• **Watch out for:** Point out any undefended piece, pin, or threat on the board. Add [[square]] tags for danger squares.
-• **Your best idea now:** Describe the simplest visual plan or piece move in plain words, and include [[from->to]] so an arrow appears on the board.`;
+Give 3 direct, concrete bullet points explaining:
+1. What changed tactically or structurally after this move.
+2. Any undefended pieces, open lines, or immediate threats in the position.
+3. The concrete best plan or refutation from this FEN.`;
 
-      const reply = await callCoachAI(prompt);
-      const parsed = parseVisualCoachReply(reply);
-      setMoveExplanation(parsed.cleanText);
-      setCoachVisuals({ arrows: parsed.arrows, highlights: parsed.highlights });
+      const reply = await callCoachAI(prompt, false);
+      setMoveExplanation(reply);
     } catch (err) {
       setMoveExplanation(`Coach connection error: ${err.message}`);
     } finally {
@@ -991,54 +1261,128 @@ Write 3 short, friendly bullet points in plain everyday English (NO move codes l
     }
   };
 
-  const handleGenerateLongTermInsights = async () => {
+  // ==========================================================================
+  // RUN 15-GAME STOCKFISH AGGREGATION + STRUCTURED JSON COACHING CARDS
+  // ==========================================================================
+  const handleRunStructuredAudit = async () => {
     if (games.length === 0) return;
     setLoadingLongTerm(true);
-    setLongTermReport('');
+    setInsightError('');
+    setInsightCards([]);
+
     try {
-      const sampleCount = Math.min(games.length, 30);
-      const summaries = games
-        .slice(0, sampleCount)
-        .map((g, i) => {
-          const openingMoves = g.frames
-            .slice(1, 15)
-            .map((f) => f.san)
-            .join(' ');
-          return `Game ${i + 1} (${g.date}, ${g.timeClass}): ${g.white} vs ${g.black} | Result: ${g.result} | Moves: ${openingMoves}`;
-        })
-        .join('\n');
+      const recent15 = games.slice(0, 15);
+      const dossier = await buildStockfishTelemetryDossier(recent15);
+      setTelemetryDossier(dossier);
 
-      const prompt = `You are coaching "${savedChessComUser || activeGame?.white || 'the student'}" after reviewing ${sampleCount} of their games.
-IMPORTANT: The student is dyslexic and finds algebraic chess notation (like "1. e4 e5 2. Nf3 Nc6" or "Bxf7+") unreadable and frustrating.
-DO NOT write any algebraic move notation in your response! Describe everything in warm, plain, everyday human English (e.g., "bringing your queen out too early", "forgetting to castle your king to safety", "leaving knights undefended on the edge").
+      setBatchScanStatus('Sending Stockfish telemetry to Gemini for JSON diagnosis…');
 
-Game data to analyze:
-${summaries}
+      const prompt = `Analyze this aggregated Stockfish evaluation telemetry across ${dossier.gamesAnalyzed} games for ${dossier.player}.
+Do NOT use cheerleading, flattery, or patronizing metaphors. Be direct, analytical, and concrete.
 
-Write a clear, encouraging, easy-to-scan report with 3 short sections and bullet points:
-1. **Your Natural Strengths & Style** (what you already do well in your games)
-2. **The 2–3 Habits Costing You Games** (explain in plain human terms what keeps happening—no move codes!)
-3. **One Simple Visual Habit to Focus On Next Game** (an easy rule of thumb they can picture while playing)`;
+STOCKFISH TELEMETRY JSON:
+${JSON.stringify(dossier, null, 2)}
 
-      const reply = await callCoachAI(prompt);
-      const parsed = parseVisualCoachReply(reply);
-      setLongTermReport(parsed.cleanText);
+TASK:
+Select the 4 to 6 most important recurring leaks, worst blunders, and missed winning tactics from the JSON above.
+Return ONLY a valid JSON array of objects (no markdown fences, no extra text). Each object MUST follow this exact schema:
+[
+  {
+    "title": "Short, specific summary of the mistake (e.g. 'Premature bishop trade in the Caro-Kann' or 'Hung knight on move 14')",
+    "category": "Opening Leak | Worst Blunder | Missed Winning Tactic",
+    "opening": "Opening name from telemetry",
+    "evalSwing": "+1.5 to -3.2",
+    "gameId": "Exact gameId string from the telemetry object",
+    "ply": 18,
+    "fen": "Exact fenBeforeMove string from the telemetry object",
+    "badMove": "The badMoveSan played (e.g. 'e5')",
+    "badMoveFrom": "Exact badMoveFrom square (e.g. 'e6')",
+    "badMoveTo": "Exact badMoveTo square (e.g. 'e5')",
+    "bestMove": "Stockfish recommended move in readable form (e.g. 'Nf6' or 'g8->f6')",
+    "bestMoveFrom": "Exact bestMoveFrom square (e.g. 'g8')",
+    "bestMoveTo": "Exact bestMoveTo square (e.g. 'f6')",
+    "explanation": "A crisp 2-sentence concrete explanation in plain English of why the played move lost advantage and what the opponent's tactical refutation was."
+  }
+]`;
+
+      const rawReply = await callCoachAI(prompt, true);
+
+      // Clean any accidental markdown code fences and parse JSON
+      const cleanedJson = rawReply
+        .replace(/^```(?:json)?\s*/i, '')
+        .replace(/```\s*$/i, '')
+        .trim();
+
+      const parsedCards = JSON.parse(cleanedJson);
+      if (!Array.isArray(parsedCards) || parsedCards.length === 0) {
+        throw new Error('Coach returned an empty insight list.');
+      }
+
+      setInsightCards(parsedCards);
+      notify(`Audit complete: ${parsedCards.length} interactive blunder cards generated.`);
     } catch (err) {
-      setLongTermReport(`Error generating long-term report: ${err.message}`);
+      console.error('Structured audit failed:', err);
+      setInsightError(err.message || 'Failed to generate structured audit.');
     } finally {
       setLoadingLongTerm(false);
+      setBatchScanStatus('');
     }
   };
 
-  const handleBulkPgnImport = () => {
+  // ==========================================================================
+  // CLICK COACHING CARD -> JUMP TO EXACT FEN + DRAW RED & GREEN ARROWS
+  // ==========================================================================
+  const handleInspectInsightCard = (card) => {
+    const matchedGame =
+      games.find((g) => g.id === card.gameId) ||
+      games.find((g) => g.gameUrl === card.gameId) ||
+      activeGame;
+
+    if (matchedGame) {
+      setSelectedGameId(matchedGame.id);
+      if (typeof card.ply === 'number' && card.ply > 0) {
+        setCurrentPly(Math.min(card.ply, matchedGame.frames.length - 1));
+      }
+    }
+
+    // Fallback square extraction if UCI squares weren't populated
+    const badFrom = card.badMoveFrom?.toLowerCase() || '';
+    const badTo = card.badMoveTo?.toLowerCase() || '';
+    let bestFrom = card.bestMoveFrom?.toLowerCase() || '';
+    let bestTo = card.bestMoveTo?.toLowerCase() || '';
+
+    if ((!bestFrom || !bestTo) && card.bestMove && card.bestMove.includes('->')) {
+      const parts = card.bestMove.split('->');
+      bestFrom = parts[0].trim().slice(-2).toLowerCase();
+      bestTo = parts[1].trim().slice(0, 2).toLowerCase();
+    }
+
+    setInspectedCard({
+      ...card,
+      badFrom,
+      badTo,
+      bestFrom,
+      bestTo,
+    });
+
+    setMoveExplanation(`${card.title} (${card.evalSwing}):\n${card.explanation}`);
+    setActiveTab('review');
+    notify(`Loaded position: ${card.title}`);
+  };
+
+  const handleBulkPgnImport = async () => {
     if (!bulkPgnInput.trim()) return;
     const parsed = parseBulkPgns(bulkPgnInput);
     setGames((prev) => [...parsed, ...prev]);
     setSelectedGameId(parsed[0].id);
     setCurrentPly(0);
+    setInspectedCard(null);
     setBulkPgnInput('');
     setShowImportModal(false);
-    notify(`Added ${parsed.length} game(s) to your library.`);
+    if (user) {
+      await saveGamesToFirestore(user, parsed);
+    }
+    notify(`Saved ${parsed.length} game(s) to your library.`);
   };
 
   // ==========================================================================
@@ -1069,7 +1413,7 @@ Write a clear, encouraging, easy-to-scan report with 3 short sections and bullet
             ChessHelper
           </h1>
           <p className="text-sm text-[#5C584F] leading-relaxed mb-6">
-            Sign in with your authorized Google account to sync your Chess.com archive, run Stockfish move-by-move analysis, and unlock your private Gemini coach.
+            Sign in with your authorized Google account to load your cloud game archive, run Stockfish telemetry audits, and inspect blunders visually.
           </p>
 
           {authError && (
@@ -1091,7 +1435,7 @@ Write a clear, encouraging, easy-to-scan report with 3 short sections and bullet
   }
 
   // ==========================================================================
-  // BOARD COORDINATE & SVG ARROW HELPERS
+  // BOARD COORDINATE & DUAL RED/GREEN SVG ARROW HELPERS
   // ==========================================================================
   const ranks = flipped ? [7, 6, 5, 4, 3, 2, 1, 0] : [0, 1, 2, 3, 4, 5, 6, 7];
   const files = flipped ? [7, 6, 5, 4, 3, 2, 1, 0] : [0, 1, 2, 3, 4, 5, 6, 7];
@@ -1107,8 +1451,21 @@ Write a clear, encouraging, easy-to-scan report with 3 short sections and bullet
     };
   };
 
-  const bestArrowStart = currentFrame?.bestMove ? getSquareCenterPct(currentFrame.bestMove.from) : null;
-  const bestArrowEnd = currentFrame?.bestMove ? getSquareCenterPct(currentFrame.bestMove.to) : null;
+  // Green Arrow = Stockfish Best Move (either from clicked Insight Card or current move scan)
+  const greenFromSq = inspectedCard?.bestFrom || currentFrame?.bestMove?.from || '';
+  const greenToSq = inspectedCard?.bestTo || currentFrame?.bestMove?.to || '';
+  const greenArrowStart = greenFromSq ? getSquareCenterPct(greenFromSq) : null;
+  const greenArrowEnd = greenToSq ? getSquareCenterPct(greenToSq) : null;
+
+  // Red Arrow = User's Bad Move (from clicked Insight Card or flagged blunder/mistake frame)
+  const redFromSq =
+    inspectedCard?.badFrom ||
+    (currentFrame?.tag === 'blunder' || currentFrame?.tag === 'mistake' ? currentFrame.from : '');
+  const redToSq =
+    inspectedCard?.badTo ||
+    (currentFrame?.tag === 'blunder' || currentFrame?.tag === 'mistake' ? currentFrame.to : '');
+  const redArrowStart = redFromSq ? getSquareCenterPct(redFromSq) : null;
+  const redArrowEnd = redToSq ? getSquareCenterPct(redToSq) : null;
 
   return (
     <div className="min-h-screen bg-[#F5F2EB] text-[#1F1E1B] flex flex-col">
@@ -1124,13 +1481,19 @@ Write a clear, encouraging, easy-to-scan report with 3 short sections and bullet
       <header className="bg-[#FAF8F4] border-b border-[#D8D1C3] px-5 py-3 flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-6">
           <div>
-            <h1 className="font-serif text-xl font-bold tracking-tight text-[#1F1E1B]">
-              ChessHelper
-            </h1>
+            <div className="flex items-center gap-2">
+              <h1 className="font-serif text-xl font-bold tracking-tight text-[#1F1E1B]">
+                ChessHelper
+              </h1>
+              <span className="inline-flex items-center gap-1 text-[10px] font-mono px-2 py-0.5 rounded-full bg-[#EFECE4] border border-[#D8D1C3] text-[#2C3E2D]">
+                <Cloud className="w-2.5 h-2.5" />
+                {loadingCloudLibrary ? 'Loading Cloud…' : cloudStatus}
+              </span>
+            </div>
             <p className="text-[11px] text-[#6B675E]">
               {savedChessComUser
-                ? `Synced: ${savedChessComUser} (${games.length} games)${lastSyncedAt ? ` · ${lastSyncedAt}` : ''}`
-                : 'Attach your Chess.com username to sync all games'}
+                ? `Linked: ${savedChessComUser} · ${games.length} games saved`
+                : 'Attach your Chess.com username once to save all games'}
             </p>
           </div>
 
@@ -1144,7 +1507,7 @@ Write a clear, encouraging, easy-to-scan report with 3 short sections and bullet
               }`}
             >
               <BookOpen className="w-3.5 h-3.5" />
-              <span>Move-by-Move Review</span>
+              <span>Board &amp; Move Review</span>
             </button>
             <button
               onClick={() => setActiveTab('insights')}
@@ -1155,14 +1518,14 @@ Write a clear, encouraging, easy-to-scan report with 3 short sections and bullet
               }`}
             >
               <TrendingUp className="w-3.5 h-3.5" />
-              <span>Long-Term Insights ({games.length})</span>
+              <span>Stockfish + AI Audit ({games.length})</span>
             </button>
           </nav>
         </div>
 
-        {/* Right Controls: One-Click Sync + Account Setup */}
+        {/* Right Controls */}
         <div className="flex items-center gap-2">
-          {savedChessComUser ? (
+          {savedChessComUser && (
             <button
               onClick={() => syncAllChessComGames(savedChessComUser, false)}
               disabled={syncingGames}
@@ -1171,7 +1534,7 @@ Write a clear, encouraging, easy-to-scan report with 3 short sections and bullet
               <RefreshCw className={`w-3.5 h-3.5 ${syncingGames ? 'animate-spin' : ''}`} />
               <span>{syncingGames ? syncProgress || 'Syncing…' : 'Sync New Games'}</span>
             </button>
-          ) : null}
+          )}
 
           <button
             onClick={() => setShowImportModal(true)}
@@ -1200,15 +1563,15 @@ Write a clear, encouraging, easy-to-scan report with 3 short sections and bullet
       </header>
 
       {/* ==================================================================== */}
-      {/* ONBOARDING BANNER IF NO USERNAME ATTACHED YET                        */}
+      {/* ONBOARDING BANNER IF NO GAMES SAVED YET                              */}
       {/* ==================================================================== */}
-      {games.length === 0 && (
+      {games.length === 0 && !loadingCloudLibrary && (
         <div className="max-w-xl mx-auto my-12 bg-[#FAF8F4] border border-[#D8D1C3] rounded-2xl p-8 text-center shadow-xs">
           <h2 className="font-serif text-2xl font-bold text-[#1F1E1B] mb-2">
             Connect Your Chess.com Account
           </h2>
           <p className="text-xs text-[#5C584F] leading-relaxed mb-5">
-            Enter your Chess.com username once to download your full game history. After that, ChessHelper automatically checks for newer games every time you open it.
+            Enter your Chess.com username once to download your entire game history to your Firebase cloud database.
           </p>
           <div className="flex gap-2 max-w-md mx-auto">
             <input
@@ -1239,11 +1602,11 @@ Write a clear, encouraging, easy-to-scan report with 3 short sections and bullet
       )}
 
       {/* ==================================================================== */}
-      {/* VIEW 1: MOVE-BY-MOVE BOARD & STOCKFISH + GEMINI COACH                */}
+      {/* VIEW 1: MOVE-BY-MOVE BOARD & DUAL RED/GREEN ARROWS                   */}
       {/* ==================================================================== */}
       {games.length > 0 && activeTab === 'review' && (
         <main className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 grid grid-cols-1 lg:grid-cols-12 gap-6">
-          {/* LEFT COLUMN: FULL DOWNLOADED GAMES LIBRARY (3 cols) */}
+          {/* LEFT COLUMN: SAVED GAMES LIBRARY (3 cols) */}
           <aside className="lg:col-span-3 bg-[#FAF8F4] border border-[#D8D1C3] rounded-2xl p-4 flex flex-col max-h-[82vh]">
             <div className="flex items-center justify-between mb-2">
               <h2 className="font-serif font-bold text-sm text-[#1F1E1B]">
@@ -1253,7 +1616,6 @@ Write a clear, encouraging, easy-to-scan report with 3 short sections and bullet
                 onClick={() => syncAllChessComGames(savedChessComUser, false)}
                 disabled={syncingGames}
                 className="text-[11px] text-[#2C3E2D] hover:underline flex items-center gap-1 cursor-pointer"
-                title="Check for newer games"
               >
                 <RefreshCw className={`w-3 h-3 ${syncingGames ? 'animate-spin' : ''}`} />
                 <span>Update</span>
@@ -1264,7 +1626,7 @@ Write a clear, encouraging, easy-to-scan report with 3 short sections and bullet
               type="text"
               value={gameFilter}
               onChange={(e) => setGameFilter(e.target.value)}
-              placeholder="Filter opponent, date, 1-0…"
+              placeholder="Filter opponent, opening, date…"
               className="w-full mb-2.5 bg-[#F5F2EB] border border-[#DFD8C8] rounded-lg px-2.5 py-1.5 text-xs text-[#1F1E1B]"
             />
 
@@ -1277,8 +1639,8 @@ Write a clear, encouraging, easy-to-scan report with 3 short sections and bullet
                     onClick={() => {
                       setSelectedGameId(g.id);
                       setCurrentPly(0);
+                      setInspectedCard(null);
                       setMoveExplanation('');
-                      setCoachVisuals({ arrows: [], highlights: [] });
                     }}
                     className={`w-full text-left p-3 rounded-xl border transition cursor-pointer ${
                       isSelected
@@ -1286,14 +1648,17 @@ Write a clear, encouraging, easy-to-scan report with 3 short sections and bullet
                         : 'bg-[#FAF8F4] border-[#E5DFD2] hover:bg-[#F5F2EB]'
                     }`}
                   >
-                    <div className="flex items-center justify-between text-xs font-semibold text-[#1F1E1B] mb-1">
+                    <div className="flex items-center justify-between text-xs font-semibold text-[#1F1E1B] mb-0.5">
                       <span className="truncate">{g.white}</span>
                       <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-[#E4DFD3]">
                         {g.result}
                       </span>
                     </div>
-                    <div className="text-xs text-[#5C584F] truncate mb-1.5">
+                    <div className="text-xs text-[#5C584F] truncate mb-1">
                       vs. {g.black}
+                    </div>
+                    <div className="text-[10px] text-[#2C3E2D] truncate mb-1 font-medium">
+                      {g.opening}
                     </div>
                     <div className="flex items-center justify-between text-[10px] text-[#7A756B] font-mono">
                       <span>{g.date}</span>
@@ -1311,8 +1676,25 @@ Write a clear, encouraging, easy-to-scan report with 3 short sections and bullet
             </div>
           </aside>
 
-          {/* CENTER COLUMN: INTERACTIVE CHESSBOARD & STOCKFISH CONTROLS (5 cols) */}
+          {/* CENTER COLUMN: INTERACTIVE CHESSBOARD & RED/GREEN ARROWS (5 cols) */}
           <section className="lg:col-span-5 flex flex-col items-center">
+            {/* Active Insight Card Banner if inspecting a blunder from the Audit tab */}
+            {inspectedCard && (
+              <div className="w-full max-w-[460px] mb-2 p-2.5 rounded-xl bg-[#EFECE4] border border-[#2C3E2D] flex items-center justify-between gap-2 text-xs">
+                <div className="truncate">
+                  <span className="font-bold text-[#8A2C22]">Red: {inspectedCard.badMove}</span>
+                  {' · '}
+                  <span className="font-bold text-[#1B5E20]">Green: {inspectedCard.bestMove}</span>
+                </div>
+                <button
+                  onClick={() => setInspectedCard(null)}
+                  className="text-[11px] underline text-[#5C584F] hover:text-[#1F1E1B] shrink-0 cursor-pointer"
+                >
+                  Exit FEN Pin
+                </button>
+              </div>
+            )}
+
             <div className="w-full max-w-[460px] flex items-center justify-between px-2 py-1.5 text-xs font-semibold text-[#1F1E1B]">
               <span>
                 {flipped ? activeGame?.white : activeGame?.black}{' '}
@@ -1321,7 +1703,9 @@ Write a clear, encouraging, easy-to-scan report with 3 short sections and bullet
                 </span>
               </span>
               <span className="font-mono text-xs px-2 py-0.5 rounded bg-[#FAF8F4] border border-[#D8D1C3]">
-                {currentFrame?.mate !== null
+                {inspectedCard
+                  ? `Swing: ${inspectedCard.evalSwing}`
+                  : currentFrame?.mate !== null
                   ? `M${Math.abs(currentFrame.mate)}`
                   : `Eval: ${currentFrame?.eval > 0 ? `+${currentFrame.eval}` : currentFrame?.eval}`}
               </span>
@@ -1334,10 +1718,10 @@ Write a clear, encouraging, easy-to-scan report with 3 short sections and bullet
                   files.map((c, cIdx) => {
                     const isDark = (r + c) % 2 === 1;
                     const sqName = coordsToSq(r, c);
-                    const piece = currentFrame?.board[r][c] || '';
+                    const piece = displayedBoard[r][c] || '';
                     const isLastMove =
-                      currentFrame?.from === sqName || currentFrame?.to === sqName;
-                    const isCoachHighlight = coachVisuals.highlights.includes(sqName);
+                      !inspectedCard &&
+                      (currentFrame?.from === sqName || currentFrame?.to === sqName);
 
                     return (
                       <div
@@ -1348,10 +1732,6 @@ Write a clear, encouraging, easy-to-scan report with 3 short sections and bullet
                       >
                         {isLastMove && (
                           <div className="absolute inset-0 bg-[#F5F682]/55 pointer-events-none" />
-                        )}
-
-                        {isCoachHighlight && (
-                          <div className="absolute inset-1 rounded-full border-4 border-[#D9534F] bg-[#D9534F]/25 pointer-events-none animate-pulse" />
                         )}
 
                         {cIdx === 0 && (
@@ -1391,66 +1771,60 @@ Write a clear, encouraging, easy-to-scan report with 3 short sections and bullet
                 )}
               </div>
 
-              {/* SVG Overlay for Stockfish (Green) & Coach Visual (Blue) Arrows */}
-              {(bestArrowStart || coachVisuals.arrows.length > 0) && (
+              {/* SVG Overlay for Red (Bad Move) & Green (Stockfish Best Move) Arrows */}
+              {((redArrowStart && redArrowEnd) || (greenArrowStart && greenArrowEnd)) && (
                 <svg
                   viewBox="0 0 100 100"
                   className="absolute inset-0 w-full h-full pointer-events-none z-20"
                 >
                   <defs>
                     <marker
-                      id="bestArrowHead"
+                      id="redArrowHead"
                       markerWidth="4"
                       markerHeight="4"
                       refX="2.5"
                       refY="2"
                       orient="auto"
                     >
-                      <polygon points="0 0, 4 2, 0 4" fill="#1B5E20" opacity="0.92" />
+                      <polygon points="0 0, 4 2, 0 4" fill="#C62828" opacity="0.92" />
                     </marker>
                     <marker
-                      id="coachArrowHead"
+                      id="greenArrowHead"
                       markerWidth="4"
                       markerHeight="4"
                       refX="2.5"
                       refY="2"
                       orient="auto"
                     >
-                      <polygon points="0 0, 4 2, 0 4" fill="#1D4ED8" opacity="0.92" />
+                      <polygon points="0 0, 4 2, 0 4" fill="#1B5E20" opacity="0.95" />
                     </marker>
                   </defs>
 
-                  {bestArrowStart && bestArrowEnd && (
+                  {redArrowStart && redArrowEnd && (
                     <line
-                      x1={bestArrowStart.x}
-                      y1={bestArrowStart.y}
-                      x2={bestArrowEnd.x}
-                      y2={bestArrowEnd.y}
-                      stroke="#1B5E20"
-                      strokeWidth="1.9"
+                      x1={redArrowStart.x}
+                      y1={redArrowStart.y}
+                      x2={redArrowEnd.x}
+                      y2={redArrowEnd.y}
+                      stroke="#C62828"
+                      strokeWidth="2.0"
                       strokeOpacity="0.9"
-                      markerEnd="url(#bestArrowHead)"
+                      markerEnd="url(#redArrowHead)"
                     />
                   )}
 
-                  {coachVisuals.arrows.map((arr, idx) => {
-                    const s = getSquareCenterPct(arr.from);
-                    const e = getSquareCenterPct(arr.to);
-                    if (!s || !e) return null;
-                    return (
-                      <line
-                        key={`${arr.from}-${arr.to}-${idx}`}
-                        x1={s.x}
-                        y1={s.y}
-                        x2={e.x}
-                        y2={e.y}
-                        stroke="#1D4ED8"
-                        strokeWidth="1.9"
-                        strokeOpacity="0.88"
-                        markerEnd="url(#coachArrowHead)"
-                      />
-                    );
-                  })}
+                  {greenArrowStart && greenArrowEnd && (
+                    <line
+                      x1={greenArrowStart.x}
+                      y1={greenArrowStart.y}
+                      x2={greenArrowEnd.x}
+                      y2={greenArrowEnd.y}
+                      stroke="#1B5E20"
+                      strokeWidth="2.0"
+                      strokeOpacity="0.95"
+                      markerEnd="url(#greenArrowHead)"
+                    />
+                  )}
                 </svg>
               )}
             </div>
@@ -1474,14 +1848,20 @@ Write a clear, encouraging, easy-to-scan report with 3 short sections and bullet
             <div className="w-full max-w-[460px] mt-2 bg-[#FAF8F4] border border-[#D8D1C3] rounded-xl p-2.5 flex items-center justify-between gap-2">
               <div className="flex items-center gap-1">
                 <button
-                  onClick={() => setCurrentPly(0)}
+                  onClick={() => {
+                    setInspectedCard(null);
+                    setCurrentPly(0);
+                  }}
                   className="p-2 rounded-lg hover:bg-[#EFECE4] text-[#1F1E1B]"
                   title="Start of game"
                 >
                   <SkipBack className="w-4 h-4" />
                 </button>
                 <button
-                  onClick={() => setCurrentPly((p) => Math.max(0, p - 1))}
+                  onClick={() => {
+                    setInspectedCard(null);
+                    setCurrentPly((p) => Math.max(0, p - 1));
+                  }}
                   className="p-2 rounded-lg hover:bg-[#EFECE4] text-[#1F1E1B]"
                   title="Previous move"
                 >
@@ -1491,18 +1871,22 @@ Write a clear, encouraging, easy-to-scan report with 3 short sections and bullet
                   {currentPly} / {(activeGame?.frames.length || 1) - 1}
                 </span>
                 <button
-                  onClick={() =>
+                  onClick={() => {
+                    setInspectedCard(null);
                     setCurrentPly((p) =>
                       Math.min((activeGame?.frames.length || 1) - 1, p + 1)
-                    )
-                  }
+                    );
+                  }}
                   className="p-2 rounded-lg hover:bg-[#EFECE4] text-[#1F1E1B]"
                   title="Next move"
                 >
                   <ChevronRight className="w-4 h-4" />
                 </button>
                 <button
-                  onClick={() => setCurrentPly((activeGame?.frames.length || 1) - 1)}
+                  onClick={() => {
+                    setInspectedCard(null);
+                    setCurrentPly((activeGame?.frames.length || 1) - 1);
+                  }}
                   className="p-2 rounded-lg hover:bg-[#EFECE4] text-[#1F1E1B]"
                   title="End of game"
                 >
@@ -1525,7 +1909,7 @@ Write a clear, encouraging, easy-to-scan report with 3 short sections and bullet
             </div>
           </section>
 
-          {/* RIGHT COLUMN: MOVE SHEET & GEMINI VISUAL COACH (4 cols) */}
+          {/* RIGHT COLUMN: MOVE SHEET & ANALYTICAL COACH BREAKDOWN (4 cols) */}
           <section className="lg:col-span-4 flex flex-col gap-4 max-h-[82vh]">
             <div className="bg-[#FAF8F4] border border-[#D8D1C3] rounded-2xl p-4 flex-1 overflow-y-auto min-h-[200px]">
               <div className="flex items-center justify-between mb-2.5">
@@ -1549,9 +1933,9 @@ Write a clear, encouraging, easy-to-scan report with 3 short sections and bullet
                     <button
                       key={frame.ply}
                       onClick={() => {
+                        setInspectedCard(null);
                         setCurrentPly(frame.ply);
                         setMoveExplanation('');
-                        setCoachVisuals({ arrows: [], highlights: [] });
                       }}
                       className={`flex items-center justify-between px-2.5 py-1.5 rounded-lg text-left transition cursor-pointer ${
                         isActive
@@ -1587,12 +1971,12 @@ Write a clear, encouraging, easy-to-scan report with 3 short sections and bullet
               </div>
             </div>
 
-            {/* Gemini Coach Panel */}
+            {/* Coach Panel */}
             <div className="bg-[#FAF8F4] border border-[#D8D1C3] rounded-2xl p-4 flex flex-col gap-3">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-1.5 text-[#2C3E2D]">
                   <Sparkles className="w-4 h-4" />
-                  <h3 className="font-serif font-bold text-sm">Coach Breakdown</h3>
+                  <h3 className="font-serif font-bold text-sm">Position Breakdown</h3>
                 </div>
                 <button
                   onClick={handleExplainCurrentMove}
@@ -1602,24 +1986,31 @@ Write a clear, encouraging, easy-to-scan report with 3 short sections and bullet
                   {loadingMoveExplain ? (
                     <>
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      <span>Thinking…</span>
+                      <span>Analyzing…</span>
                     </>
                   ) : (
-                    <span>Explain Position</span>
+                    <span>Analyze Position</span>
                   )}
                 </button>
               </div>
 
-              {currentFrame?.bestMove && (
+              {(inspectedCard || currentFrame?.bestMove) && (
                 <div className="p-2.5 rounded-xl bg-[#EBF3EB] border border-[#C3D9C4] text-xs text-[#1E3A20]">
-                  <strong>Stockfish Best Move:</strong>{' '}
-                  <span className="font-mono font-bold">{currentFrame.bestMove.san}</span> (green arrow on board)
+                  <span className="inline-block w-2 h-2 rounded-full bg-[#C62828] mr-1.5" />
+                  <strong>Played:</strong>{' '}
+                  <span className="font-mono">{inspectedCard?.badMove || currentFrame?.san}</span>
+                  {'   '}
+                  <span className="inline-block w-2 h-2 rounded-full bg-[#1B5E20] ml-2 mr-1.5" />
+                  <strong>Best:</strong>{' '}
+                  <span className="font-mono font-bold">
+                    {inspectedCard?.bestMove || currentFrame?.bestMove?.san}
+                  </span>
                 </div>
               )}
 
-              <div className="text-[13px] text-[#1F1E1B] leading-7 tracking-[0.01em] whitespace-pre-wrap max-h-64 overflow-y-auto bg-[#F5F2EB] p-3.5 rounded-xl border border-[#E5DFD2]">
+              <div className="text-[13px] text-[#1F1E1B] leading-7 whitespace-pre-wrap max-h-60 overflow-y-auto bg-[#F5F2EB] p-3.5 rounded-xl border border-[#E5DFD2]">
                 {moveExplanation ||
-                  'Click "Explain Position" on any move for a plain-English visual breakdown—your coach will highlight danger squares and draw arrows directly on the board.'}
+                  'Click any card in "Stockfish + AI Audit" to load its exact FEN with Red/Green arrows here, or click "Analyze Position" on any move.'}
               </div>
             </div>
           </section>
@@ -1627,58 +2018,164 @@ Write a clear, encouraging, easy-to-scan report with 3 short sections and bullet
       )}
 
       {/* ==================================================================== */}
-      {/* VIEW 2: LONG-TERM MULTI-GAME INSIGHTS                              */}
+      {/* VIEW 2: STOCKFISH TELEMETRY AGGREGATOR + CLICKABLE JSON BLUNDER CARDS */}
       {/* ==================================================================== */}
       {games.length > 0 && activeTab === 'insights' && (
-        <main className="flex-1 max-w-4xl w-full mx-auto p-6">
-          <div className="bg-[#FAF8F4] border border-[#D8D1C3] rounded-2xl p-6 sm:p-8 shadow-xs">
-            <div className="flex flex-wrap items-center justify-between gap-4 pb-5 border-b border-[#E5DFD2]">
+        <main className="flex-1 max-w-5xl w-full mx-auto p-6 space-y-6">
+          {/* Header & Trigger Card */}
+          <div className="bg-[#FAF8F4] border border-[#D8D1C3] rounded-2xl p-6 shadow-xs">
+            <div className="flex flex-wrap items-center justify-between gap-4">
               <div>
                 <h2 className="font-serif text-2xl font-bold text-[#1F1E1B]">
-                  Long-Term Pattern Scan
+                  15-Game Stockfish Telemetry &amp; Blunder Cards
                 </h2>
                 <p className="text-xs text-[#5C584F] mt-1">
-                  Scans your downloaded library ({games.length} total games for{' '}
-                  <strong>{savedChessComUser || 'your account'}</strong>) to spot recurring opening habits and tactical blind spots.
+                  Aggregates Stockfish evaluations across your last {Math.min(games.length, 15)} games (Opening leak rates, worst blunders by phase, and missed tactics) into interactive board cards.
                 </p>
               </div>
 
               <button
-                onClick={handleGenerateLongTermInsights}
+                onClick={handleRunStructuredAudit}
                 disabled={loadingLongTerm || games.length === 0}
                 className="bg-[#2C3E2D] hover:bg-[#223123] disabled:opacity-50 text-[#FAF8F4] text-xs font-semibold px-4 py-2.5 rounded-xl flex items-center gap-2 transition cursor-pointer"
               >
                 {loadingLongTerm ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>Scanning Games…</span>
+                    <span>{batchScanStatus || 'Running Stockfish Audit…'}</span>
                   </>
                 ) : (
                   <>
-                    <Sparkles className="w-4 h-4" />
-                    <span>Run Long-Term Scan</span>
+                    <Cpu className="w-4 h-4" />
+                    <span>Run Stockfish + AI Audit</span>
                   </>
                 )}
               </button>
             </div>
 
-            <div className="mt-6 text-[15px] text-[#1F1E1B] leading-8 tracking-[0.01em] whitespace-pre-wrap bg-[#F5F2EB] p-6 rounded-xl border border-[#E5DFD2] min-h-[260px]">
-              {longTermReport ||
-                'Click "Run Long-Term Scan" to get a plain-English coaching breakdown of your habits across your downloaded games—no confusing chess notation.'}
-            </div>
+            {insightError && (
+              <div className="mt-4 p-3 rounded-xl bg-[#FBEAE8] border border-[#E0B4AF] text-xs text-[#8A2C22]">
+                {insightError}
+              </div>
+            )}
           </div>
+
+          {/* OPENING LEAK RATE TABLE (Pre-computed Stockfish Telemetry) */}
+          {telemetryDossier?.openingLeakRates?.length > 0 && (
+            <div className="bg-[#FAF8F4] border border-[#D8D1C3] rounded-2xl p-6 shadow-xs">
+              <h3 className="font-serif text-lg font-bold text-[#1F1E1B] mb-1">
+                Opening Leak Rate (First 10 Moves)
+              </h3>
+              <p className="text-xs text-[#5C584F] mb-4">
+                Calculated directly by Stockfish across your last {telemetryDossier.gamesAnalyzed} games. Higher centipawn loss indicates early structural or tactical leaks.
+              </p>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-[#D8D1C3] text-[#5C584F] font-mono text-[11px]">
+                      <th className="py-2 pr-4">Opening</th>
+                      <th className="py-2 px-3">Color</th>
+                      <th className="py-2 px-3">Record</th>
+                      <th className="py-2 px-3">Win %</th>
+                      <th className="py-2 pl-3">Avg CP Loss (Moves 1–10)</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#E5DFD2]">
+                    {telemetryDossier.openingLeakRates.map((row, idx) => (
+                      <tr key={idx} className="hover:bg-[#F5F2EB]">
+                        <td className="py-2.5 pr-4 font-semibold text-[#1F1E1B]">
+                          {row.opening}
+                        </td>
+                        <td className="py-2.5 px-3 font-mono">{row.color}</td>
+                        <td className="py-2.5 px-3 font-mono">{row.winLossDraw}</td>
+                        <td className="py-2.5 px-3 font-mono">{row.winRatePct}%</td>
+                        <td className="py-2.5 pl-3 font-mono">
+                          <span
+                            className={`px-2 py-0.5 rounded font-semibold ${
+                              row.avgCentipawnLossFirst10Moves >= 60
+                                ? 'bg-[#FBEAE8] text-[#8A2C22]'
+                                : row.avgCentipawnLossFirst10Moves >= 35
+                                ? 'bg-[#FFF3E0] text-[#E65100]'
+                                : 'bg-[#EBF3EB] text-[#1B5E20]'
+                            }`}
+                          >
+                            {row.avgCentipawnLossFirst10Moves} cp
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {/* CLICKABLE STRUCTURED COACHING CARDS */}
+          {insightCards.length > 0 ? (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {insightCards.map((card, idx) => (
+                <button
+                  key={idx}
+                  onClick={() => handleInspectInsightCard(card)}
+                  className="text-left bg-[#FAF8F4] hover:bg-[#EFECE4] border border-[#D8D1C3] hover:border-[#2C3E2D] rounded-2xl p-5 shadow-xs transition flex flex-col justify-between gap-4 cursor-pointer group"
+                >
+                  <div>
+                    <div className="flex items-center justify-between gap-2 mb-2">
+                      <span className="text-[10px] font-mono uppercase tracking-wider px-2 py-0.5 rounded bg-[#EFECE4] group-hover:bg-[#FAF8F4] text-[#2C3E2D] font-semibold">
+                        {card.category || 'Blunder'} · {card.opening}
+                      </span>
+                      <span className="text-xs font-mono font-bold text-[#8A2C22] bg-[#FBEAE8] px-2 py-0.5 rounded">
+                        {card.evalSwing}
+                      </span>
+                    </div>
+
+                    <h4 className="font-serif text-lg font-bold text-[#1F1E1B] mb-2">
+                      {card.title}
+                    </h4>
+
+                    <p className="text-[13px] text-[#2C2A25] leading-6">
+                      {card.explanation}
+                    </p>
+                  </div>
+
+                  <div className="pt-3 border-t border-[#E5DFD2] flex items-center justify-between text-xs">
+                    <div className="font-mono flex items-center gap-3">
+                      <span className="text-[#8A2C22] font-semibold">
+                        Played: {card.badMove}
+                      </span>
+                      <span className="text-[#1B5E20] font-semibold">
+                        Best: {card.bestMove}
+                      </span>
+                    </div>
+
+                    <span className="inline-flex items-center gap-1 font-semibold text-[#2C3E2D] group-hover:translate-x-0.5 transition">
+                      <span>Inspect on Board</span>
+                      <ArrowUpRight className="w-3.5 h-3.5" />
+                    </span>
+                  </div>
+                </button>
+              ))}
+            </div>
+          ) : (
+            !loadingLongTerm && (
+              <div className="bg-[#FAF8F4] border border-[#D8D1C3] rounded-2xl p-10 text-center text-xs text-[#5C584F]">
+                Click <strong>"Run Stockfish + AI Audit"</strong> above to evaluate your last 15 games with Stockfish and generate clickable blunder cards with Red &amp; Green board arrows.
+              </div>
+            )
+          )}
         </main>
       )}
 
       {/* ==================================================================== */}
-      {/* MODAL 1: ATTACH CHESS.COM USERNAME (FULL ARCHIVE SYNC) & BULK PGN    */}
+      {/* MODAL 1: ATTACH CHESS.COM USERNAME & BULK PGN                        */}
       {/* ==================================================================== */}
       {showImportModal && (
         <div className="fixed inset-0 bg-black/50 flex items-center justify-center p-4 z-50">
           <div className="bg-[#FAF8F4] border border-[#D8D1C3] rounded-2xl max-w-lg w-full p-6 shadow-xl">
             <div className="flex items-center justify-between mb-4">
               <h3 className="font-serif text-lg font-bold text-[#1F1E1B]">
-                Chess.com Auto-Sync &amp; PGNs
+                Chess.com Cloud Sync &amp; PGNs
               </h3>
               <button
                 onClick={() => setShowImportModal(false)}
@@ -1688,13 +2185,12 @@ Write a clear, encouraging, easy-to-scan report with 3 short sections and bullet
               </button>
             </div>
 
-            {/* Chess.com Full Archive Sync */}
             <div className="mb-5 pb-5 border-b border-[#E5DFD2]">
               <label className="block text-xs font-bold text-[#1F1E1B] mb-1">
-                Attached Chess.com Username (Downloads Full History &amp; Auto-Updates)
+                Attached Chess.com Username (Downloads Full History to Cloud)
               </label>
               <p className="text-[11px] text-[#6B675E] mb-2.5">
-                Once attached, all your past games are saved locally and newer games are fetched automatically whenever you open the app.
+                Once attached, all your past games are saved on your Firebase server and newer games are fetched automatically whenever you open the app.
               </p>
               <div className="flex gap-2">
                 <input
@@ -1722,7 +2218,6 @@ Write a clear, encouraging, easy-to-scan report with 3 short sections and bullet
               )}
             </div>
 
-            {/* Optional Bulk PGN Paste */}
             <div>
               <label className="block text-xs font-bold text-[#1F1E1B] mb-1.5">
                 Or Paste Extra PGNs Manually
@@ -1746,7 +2241,7 @@ Write a clear, encouraging, easy-to-scan report with 3 short sections and bullet
                     className="text-[11px] text-[#8A2C22] hover:underline flex items-center gap-1 cursor-pointer"
                   >
                     <Trash2 className="w-3 h-3" />
-                    <span>Reset cached games</span>
+                    <span>Reset local cache</span>
                   </button>
                 ) : (
                   <span />
