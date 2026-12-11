@@ -1257,27 +1257,6 @@ export default function App() {
 
     throw new Error('AI response did not contain valid audit JSON.');
   }
-    const stripped = rawText
-      .replace(/```json/gi, '')
-      .replace(/```/g, '')
-      .trim();
-
-    const startIdx = stripped.indexOf('[');
-    const endIdx = stripped.lastIndexOf(']');
-    if (startIdx === -1 || endIdx === -1 || endIdx <= startIdx) {
-      throw new Error('AI response did not contain a JSON array.');
-    }
-
-    const slice = stripped
-      .slice(startIdx, endIdx + 1)
-      .replace(/,\s*([\]}])/g, '$1'); // remove trailing commas
-
-    const parsed = JSON.parse(slice);
-    if (!Array.isArray(parsed) || parsed.length === 0) {
-      throw new Error('Parsed JSON array was empty.');
-    }
-    return parsed;
-  }
 
   // ==========================================================================
   // RUN 15-GAME STOCKFISH AGGREGATION + STYLE PROFILE + BLUNDER CARDS
