@@ -1259,6 +1259,91 @@ export default function App() {
   }
 
   // ==========================================================================
+  // GEMINI COACH CALLER & SINGLE-POSITION EXPLAINER
+  // ==========================================================================
+  const callCoachAI = async (prompt) => {
+    if (workerEndpoint.trim()) {
+      const idToken = user ? await user.getIdToken(true) : '';
+      const res = await fetch(workerEndpoint.trim(), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+        },
+        body: JSON.stringify({ prompt }),
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || `Worker returned HTTP ${res.status}`);
+      }
+      return data.reply;
+    }
+
+    if (directGeminiKey.trim()) {
+      const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${directGeminiKey.trim()}`;
+      const res = await fetch(apiUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          systemInstruction: {
+            parts: [
+              {
+                text: 'You are a direct, analytical chess coach. Avoid cheerleading, patronizing metaphors, or long notation chains. Explain concrete piece relationships, threats, and tactical refutations in plain, clear English.',
+              },
+            ],
+          },
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error?.message || 'Direct Gemini API call failed.');
+      }
+      return data?.candidates?.[0]?.content?.parts?.[0]?.text || 'No response generated.';
+    }
+
+    throw new Error('No Cloudflare Worker URL or Gemini API Key configured.');
+  };
+
+  const handleExplainCurrentMove = async () => {
+    if (!activeGame) return;
+    setLoadingMoveExplain(true);
+    setMoveExplanation('');
+
+    try {
+      const activeFen = inspectedCard?.fen || currentFrame?.fen || '';
+      const playedMove = inspectedCard?.badMove || currentFrame?.san || 'Starting position';
+      const bestSuggestion =
+        inspectedCard?.bestMove || currentFrame?.bestMove?.san || '';
+
+      const evalDisplay = inspectedCard
+        ? inspectedCard.evalSwing
+        : currentFrame?.mate !== null && currentFrame?.mate !== undefined
+        ? `Mate in ${Math.abs(currentFrame.mate)}`
+        : `${currentFrame?.eval > 0 ? '+' : ''}${currentFrame?.eval ?? 0}`;
+
+      const prompt = `Analyze this exact chess position directly and concisely (no cheerleading, no long notation chains):
+- Match: ${activeGame.white} vs ${activeGame.black} (${activeGame.opening})
+- FEN: ${activeFen}
+- Move under review: ${playedMove} (Evaluation: ${evalDisplay})
+${bestSuggestion ? `- Stockfish recommended move: ${bestSuggestion}` : ''}
+
+Give 3 short, direct bullet points in plain English:
+1. What changed tactically or structurally on the board after ${playedMove}.
+2. Which specific squares, files, or undefended pieces are now vulnerable.
+3. The concrete best plan or refutation from this exact FEN.`;
+
+      const reply = await callCoachAI(prompt);
+      setMoveExplanation(reply);
+    } catch (err) {
+      setMoveExplanation(`Coach connection error: ${err.message}`);
+    } finally {
+      setLoadingMoveExplain(false);
+    }
+  };
+
+  // ==========================================================================
   // RUN 15-GAME STOCKFISH AGGREGATION + STYLE PROFILE + BLUNDER CARDS
   // ==========================================================================
   const handleRunStructuredAudit = async () => {
