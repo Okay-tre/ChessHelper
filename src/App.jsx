@@ -1,3 +1,4 @@
+```react
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { initializeApp } from 'firebase/app';
 import {
@@ -1369,14 +1370,27 @@ ${JSON.stringify(dossier, null, 2)}
 TASK:
 Return ONLY a single raw JSON object starting with { and ending with }. No markdown fences, no intro text.
 It must contain TWO top-level keys:
-1. "styleProfile": an objective, data-backed diagnosis of how this player actually plays across phases (based on forcingMoveRatePct, phaseBreakdown CP loss, openingLeakRates, and winningAdvantageConversion).
+1. "styleProfile": a thorough, data-backed coaching diagnosis of their overall playing style, concrete strengths, weaknesses, and actionable improvement tips based on forcingMoveRatePct, phaseBreakdown CP loss, openingLeakRates, and winningAdvantageConversion.
 2. "blunderCards": 3 to 6 clickable cards for their worst blunders, missed winning tactics, or opening leaks.
 
 EXACT JSON SCHEMA:
 {
   "styleProfile": {
     "archetype": "Concise 3-5 word analytical label (e.g., 'Sharp Tactician with Conversion Leaks' or 'Solid Opening, Volatile Middlegame')",
-    "summary": "2-3 direct sentences summarizing their overall playing tendencies, pace, and where games are won or lost.",
+    "summary": "2-3 direct sentences describing their overall playing style, pace, and how their games typically unfold.",
+    "strengths": [
+      "Specific strength backed by their actual Stockfish numbers or opening results (1-2 sentences)",
+      "Second concrete strength observed across these 15 games (1-2 sentences)"
+    ],
+    "weaknesses": [
+      "Specific recurring weakness backed by phase CP loss, opening leak rate, or conversion stats (1-2 sentences)",
+      "Second concrete weakness costing them advantage (1-2 sentences)"
+    ],
+    "improvementTips": [
+      "Actionable, concrete habit or calculation drill to fix their #1 weakness right now (1-2 sentences)",
+      "Second specific adjustment for their openings or middlegame decisions (1-2 sentences)",
+      "Third practical habit to convert winning positions cleanly (1-2 sentences)"
+    ],
     "pillars": [
       {
         "label": "Opening & Structure",
@@ -2167,7 +2181,7 @@ EXACT JSON SCHEMA:
               <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[#E5DFD2] pb-4">
                 <div>
                   <span className="text-[10px] font-mono uppercase tracking-wider px-2.5 py-0.5 rounded bg-[#EFECE4] text-[#2C3E2D] font-semibold">
-                    Overall Playing Style Profile
+                    AI Coach: Overall Game Style &amp; Diagnosis
                   </span>
                   <h3 className="font-serif text-xl font-bold text-[#1F1E1B] mt-2">
                     {styleProfile.archetype}
@@ -2200,6 +2214,47 @@ EXACT JSON SCHEMA:
                   </div>
                 )}
               </div>
+
+              {/* Strengths & Weaknesses Two-Column Breakdown */}
+              {(Array.isArray(styleProfile.strengths) || Array.isArray(styleProfile.weaknesses)) && (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div className="bg-[#EBF3EB] border border-[#C3D9C4] rounded-xl p-4">
+                    <div className="text-xs font-mono font-bold text-[#1B5E20] uppercase tracking-wide mb-2">
+                      Core Strengths
+                    </div>
+                    <ul className="space-y-2 text-[13px] text-[#1E3A20] leading-6 list-disc pl-4">
+                      {(styleProfile.strengths || []).map((item, idx) => (
+                        <li key={idx}>{item}</li>
+                      ))}
+                    </ul>
+                  </div>
+
+                  <div className="bg-[#FBEAE8] border border-[#E0B4AF] rounded-xl p-4">
+                    <div className="text-xs font-mono font-bold text-[#8A2C22] uppercase tracking-wide mb-2">
+                      Key Weaknesses
+                    </div>
+                    <ul className="space-y-2 text-[13px] text-[#5E1C15] leading-6 list-disc pl-4">
+                      {(styleProfile.weaknesses || []).map((item, idx) => (
+                        <li key={idx}>{item}</li>
+                      ))}
+                    </ul>
+                  </div>
+                </div>
+              )}
+
+              {/* Concrete Improvement Tips */}
+              {Array.isArray(styleProfile.improvementTips) && styleProfile.improvementTips.length > 0 && (
+                <div className="bg-[#F5F2EB] border border-[#D8D1C3] rounded-xl p-4">
+                  <div className="text-xs font-mono font-bold text-[#2C3E2D] uppercase tracking-wide mb-2">
+                    Actionable Improvement Tips
+                  </div>
+                  <ol className="space-y-2 text-[13px] text-[#1F1E1B] leading-6 list-decimal pl-5">
+                    {styleProfile.improvementTips.map((tip, idx) => (
+                      <li key={idx}>{tip}</li>
+                    ))}
+                  </ol>
+                </div>
+              )}
 
               {Array.isArray(styleProfile.pillars) && styleProfile.pillars.length > 0 && (
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -2492,3 +2547,4 @@ EXACT JSON SCHEMA:
     </div>
   );
 }
+```
