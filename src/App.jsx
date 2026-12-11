@@ -1114,35 +1114,38 @@ export default function App() {
           const bestFrom = bestUci.slice(0, 2);
           const bestTo = bestUci.slice(2, 4);
 
-          // Flag major blunders & tactical misses (eval drop > 2.0)
-          if (evalDrop >= 2.0) {
-            const record = {
-              gameId: game.id,
-              gameUrl: game.gameUrl,
-              opponent: userColor === 'w' ? game.black : game.white,
-              userColor: userColor === 'w' ? 'White' : 'Black',
-              opening: game.opening,
-              phase,
-              moveNumber: fullMoveNumber,
-              ply,
-              fenBeforeMove: prevFrame.fen,
-              badMoveSan: currFrame.san,
-              badMoveFrom: currFrame.from || '',
-              badMoveTo: currFrame.to || '',
-              bestMoveUci: bestUci,
-              bestMoveFrom: bestFrom,
-              bestMoveTo: bestTo,
-              evalBefore: `${userEvalBefore >= 0 ? '+' : ''}${userEvalBefore.toFixed(1)}`,
-              evalAfter: `${userEvalAfter >= 0 ? '+' : ''}${userEvalAfter.toFixed(1)}`,
-              evalDrop: evalDrop.toFixed(1),
-            };
+          const record = {
+            gameId: game.id,
+            gameUrl: game.gameUrl,
+            opponent: userColor === 'w' ? game.black : game.white,
+            userColor: userColor === 'w' ? 'White' : 'Black',
+            opening: game.opening,
+            phase,
+            moveNumber: fullMoveNumber,
+            ply,
+            fenBeforeMove: prevFrame.fen,
+            badMoveSan: currFrame.san,
+            badMoveFrom: currFrame.from || '',
+            badMoveTo: currFrame.to || '',
+            bestMoveUci: bestUci,
+            bestMoveFrom: bestFrom,
+            bestMoveTo: bestTo,
+            evalBefore: `${userEvalBefore >= 0 ? '+' : ''}${userEvalBefore.toFixed(1)}`,
+            evalAfter: `${userEvalAfter >= 0 ? '+' : ''}${userEvalAfter.toFixed(1)}`,
+            evalDrop: evalDrop.toFixed(1),
+          };
 
+          // Flag major blunders & tactical misses (eval drop >= 1.5)
+          if (evalDrop >= 1.5) {
             allUserBlunders.push(record);
 
-            // Missed winning tactic if user had a clear advantage (+1.5 or better) and blew it
-            if (userEvalBefore >= 1.5) {
+            // Missed winning tactic if user had an advantage (+1.0 or better) and dropped >= 2.0
+            if (userEvalBefore >= 1.0 && evalDrop >= 2.0) {
               recurringTacticalMisses.push(record);
             }
+          } else if (evalDrop >= 0.6 && allUserBlunders.length < 10) {
+            // Keep notable inaccuracies as backup candidates so cards still populate
+            allUserBlunders.push(record);
           }
         }
       }
@@ -1167,10 +1170,37 @@ export default function App() {
       gamesAnalyzed: targetGames.length,
       player: savedChessComUser || 'User',
       openingLeakRates: openingLeakSummary,
-      topWorstBlunders: allUserBlunders.slice(0, 5),
+      topWorstBlunders: allUserBlunders.slice(0, 6),
       missedWinningTactics: recurringTacticalMisses.slice(0, 4),
     };
   };
+
+  // Extract a valid JSON array even if Gemini adds markdown fences or surrounding text
+  function parseJsonArraySafely(rawText) {
+    if (!rawText || typeof rawText !== 'string') {
+      throw new Error('Empty response from AI coach.');
+    }
+    const stripped = rawText
+      .replace(/```json/gi, '')
+      .replace(/```/g, '')
+      .trim();
+
+    const startIdx = stripped.indexOf('[');
+    const endIdx = stripped.lastIndexOf(']');
+    if (startIdx === -1 || endIdx === -1 || endIdx <= startIdx) {
+      throw new Error('AI response did not contain a JSON array.');
+    }
+
+    const slice = stripped
+      .slice(startIdx, endIdx + 1)
+      .replace(/,\s*([\]}])/g, '$1'); // remove trailing commas
+
+    const parsed = JSON.parse(slice);
+    if (!Array.isArray(parsed) || parsed.length === 0) {
+      throw new Error('Parsed JSON array was empty.');
+    }
+    return parsed;
+  }
 
   // ==========================================================================
   // GEMINI COACH CALLER (Authenticated Cloudflare Worker + Direct Fallback)
@@ -1275,54 +1305,47 @@ Give 3 direct, concrete bullet points explaining:
       const dossier = await buildStockfishTelemetryDossier(recent15);
       setTelemetryDossier(dossier);
 
-      setBatchScanStatus('Sending Stockfish telemetry to Gemini for JSON diagnosis…');
+      setBatchScanStatus('Asking Gemini for JSON blunder & opening diagnosis…');
 
       const prompt = `Analyze this aggregated Stockfish evaluation telemetry across ${dossier.gamesAnalyzed} games for ${dossier.player}.
-Do NOT use cheerleading, flattery, or patronizing metaphors. Be direct, analytical, and concrete.
+Be direct, analytical, and concrete. Do NOT use cheerleading, flattery, or patronizing metaphors.
 
 STOCKFISH TELEMETRY JSON:
 ${JSON.stringify(dossier, null, 2)}
 
 TASK:
-Select the 4 to 6 most important recurring leaks, worst blunders, and missed winning tactics from the JSON above.
-Return ONLY a valid JSON array of objects (no markdown fences, no extra text). Each object MUST follow this exact schema:
+Create 3 to 6 coaching cards based on the blunders, missed tactics, and opening leak rates above.
+Return ONLY a raw JSON array starting with [ and ending with ]. No markdown fences, no intro text.
+Each object MUST have these exact keys:
 [
   {
-    "title": "Short, specific summary of the mistake (e.g. 'Premature bishop trade in the Caro-Kann' or 'Hung knight on move 14')",
+    "title": "Short specific mistake summary",
     "category": "Opening Leak | Worst Blunder | Missed Winning Tactic",
-    "opening": "Opening name from telemetry",
+    "opening": "Opening name",
     "evalSwing": "+1.5 to -3.2",
-    "gameId": "Exact gameId string from the telemetry object",
-    "ply": 18,
-    "fen": "Exact fenBeforeMove string from the telemetry object",
-    "badMove": "The badMoveSan played (e.g. 'e5')",
-    "badMoveFrom": "Exact badMoveFrom square (e.g. 'e6')",
-    "badMoveTo": "Exact badMoveTo square (e.g. 'e5')",
-    "bestMove": "Stockfish recommended move in readable form (e.g. 'Nf6' or 'g8->f6')",
-    "bestMoveFrom": "Exact bestMoveFrom square (e.g. 'g8')",
-    "bestMoveTo": "Exact bestMoveTo square (e.g. 'f6')",
-    "explanation": "A crisp 2-sentence concrete explanation in plain English of why the played move lost advantage and what the opponent's tactical refutation was."
+    "gameId": "Exact gameId from telemetry",
+    "ply": 12,
+    "fen": "Exact fenBeforeMove from telemetry",
+    "badMove": "badMoveSan played",
+    "badMoveFrom": "badMoveFrom square (e.g. e6)",
+    "badMoveTo": "badMoveTo square (e.g. e5)",
+    "bestMove": "Stockfish recommended move (e.g. Nf6 or g8->f6)",
+    "bestMoveFrom": "bestMoveFrom square (e.g. g8)",
+    "bestMoveTo": "bestMoveTo square (e.g. f6)",
+    "explanation": "2-sentence concrete explanation of why the move lost evaluation and how the opponent punishes it."
   }
 ]`;
 
       const rawReply = await callCoachAI(prompt, true);
-
-      // Clean any accidental markdown code fences and parse JSON
-      const cleanedJson = rawReply
-        .replace(/^```(?:json)?\s*/i, '')
-        .replace(/```\s*$/i, '')
-        .trim();
-
-      const parsedCards = JSON.parse(cleanedJson);
-      if (!Array.isArray(parsedCards) || parsedCards.length === 0) {
-        throw new Error('Coach returned an empty insight list.');
-      }
+      const parsedCards = parseJsonArraySafely(rawReply);
 
       setInsightCards(parsedCards);
-      notify(`Audit complete: ${parsedCards.length} interactive blunder cards generated.`);
+      notify(`Audit complete: ${parsedCards.length} clickable board cards ready.`);
     } catch (err) {
       console.error('Structured audit failed:', err);
-      setInsightError(err.message || 'Failed to generate structured audit.');
+      setInsightError(
+        `${err.message || 'Failed to parse AI JSON cards.'} Check that your Cloudflare Worker or Gemini key is active.`
+      );
     } finally {
       setLoadingLongTerm(false);
       setBatchScanStatus('');
