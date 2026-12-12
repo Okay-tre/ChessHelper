@@ -1,4 +1,3 @@
-```react
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { initializeApp } from 'firebase/app';
 import {
@@ -127,7 +126,15 @@ function boardToFen(board, isWhiteTurn, castlingRights = 'KQkq', moveNum = 1) {
     if (empty > 0) str += empty;
     return str;
   });
-  return `${rows.join('/')} ${isWhiteTurn ? 'w' : 'b'} ${castlingRights || '-'} - 0 ${moveNum}`;
+  return (
+    rows.join('/') +
+    ' ' +
+    (isWhiteTurn ? 'w' : 'b') +
+    ' ' +
+    (castlingRights || '-') +
+    ' - 0 ' +
+    moveNum
+  );
 }
 
 function fenToBoard(fen) {
@@ -2547,4 +2554,3 @@ EXACT JSON SCHEMA:
     </div>
   );
 }
-```
