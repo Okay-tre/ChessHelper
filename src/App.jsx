@@ -38,7 +38,48 @@ import {
   Cloud,
   ArrowUpRight,
   AlertTriangle,
+  ListFilter,
+  Smartphone,
 } from 'lucide-react';
+
+// ============================================================================
+// CUSTOM BRAND LOGO (Matches Your Knight + Two Sparkles SVG)
+// ============================================================================
+function ChessHelperLogo({ className = 'w-8 h-8' }) {
+  return (
+    <svg viewBox="0 0 280 280" className={className} aria-label="ChessHelper Logo">
+      <rect width="280" height="280" rx="64" fill="#241F1B" stroke="#3B322B" strokeWidth="6" />
+      <g transform="translate(22, 16) scale(0.92)">
+        <path
+          fill="#F3EFEA"
+          d="M116 28 C148 28 182 54 196 102 C206 138 206 184 198 214 L84 214 C90 184 114 162 126 144 L96 126 L72 138 C52 146 38 134 32 114 L26 94 L68 76 C76 48 94 28 116 28 Z"
+        />
+        <circle cx="96" cy="74" r="10" fill="#241F1B" />
+        <rect
+          x="44"
+          y="102"
+          width="24"
+          height="7"
+          rx="3.5"
+          transform="rotate(-18 44 102)"
+          fill="#241F1B"
+        />
+        <path
+          fill="#F3EFEA"
+          d="M68 228 L208 228 C215 228 220 233 220 240 L220 252 L56 252 L56 240 C56 233 61 228 68 228 Z"
+        />
+        <path
+          fill="#5EA375"
+          d="M214 34 C214 29 222 29 222 34 L222 48 L236 48 C241 48 241 56 236 56 L222 56 L222 70 C222 75 214 75 214 70 L214 56 L200 56 C195 56 195 48 200 48 L214 48 Z"
+        />
+        <path
+          fill="#D98A3C"
+          d="M244 88 C244 85 249 85 249 88 L249 96 L257 96 C260 96 260 101 257 101 L249 101 L249 109 C249 112 244 112 244 109 L244 101 L236 101 C233 101 233 96 236 96 L244 96 Z"
+        />
+      </g>
+    </svg>
+  );
+}
 
 // ============================================================================
 // FIREBASE CONFIGURATION (Your chesshelper-d07f1 project)
@@ -605,6 +646,8 @@ export default function App() {
   const [activeTab, setActiveTab] = useState('review');
   const [showImportModal, setShowImportModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const [installPromptEvent, setInstallPromptEvent] = useState(null);
   const [bulkPgnInput, setBulkPgnInput] = useState('');
 
   // Gemini & Worker Configuration
@@ -630,6 +673,29 @@ export default function App() {
   const notify = (msg) => {
     setToast(msg);
     setTimeout(() => setToast(''), 4000);
+  };
+
+  // Capture Android Chrome PWA install prompt
+  useEffect(() => {
+    const handleBeforeInstall = (e) => {
+      e.preventDefault();
+      setInstallPromptEvent(e);
+    };
+    window.addEventListener('beforeinstallprompt', handleBeforeInstall);
+    return () => window.removeEventListener('beforeinstallprompt', handleBeforeInstall);
+  }, []);
+
+  const handleInstallAndroidApp = async () => {
+    if (installPromptEvent) {
+      installPromptEvent.prompt();
+      const choice = await installPromptEvent.userChoice;
+      if (choice?.outcome === 'accepted') {
+        setInstallPromptEvent(null);
+        notify('ChessHelper installed to your Home Screen!');
+      }
+    } else {
+      notify('In Chrome on Android, tap ⋮ (top right) → "Add to Home screen" or "Install app".');
+    }
   };
 
   useEffect(() => {
@@ -1512,9 +1578,9 @@ EXACT JSON SCHEMA:
   // ==========================================================================
   if (authLoading) {
     return (
-      <div className="min-h-screen bg-[#F5F2EB] flex items-center justify-center text-[#1F1E1B]">
+      <div className="min-h-screen bg-[#141210] flex items-center justify-center text-[#F3EFEA]">
         <div className="flex items-center gap-3 font-serif text-lg">
-          <Loader2 className="w-5 h-5 animate-spin text-[#2C3E2D]" />
+          <Loader2 className="w-5 h-5 animate-spin text-[#5EA375]" />
           <span>Opening ChessHelper study room…</span>
         </div>
       </div>
@@ -1523,30 +1589,31 @@ EXACT JSON SCHEMA:
 
   if (!user) {
     return (
-      <div className="min-h-screen bg-[#F5F2EB] text-[#1F1E1B] flex items-center justify-center p-6">
-        <div className="max-w-md w-full bg-[#FAF8F4] border border-[#D8D1C3] rounded-2xl p-8 shadow-sm">
-          <div className="flex items-center gap-2.5 text-[#2C3E2D] mb-4">
-            <ShieldCheck className="w-6 h-6" />
-            <span className="text-xs font-mono uppercase tracking-wider font-semibold">
-              Private Study Room
+      <div className="min-h-screen bg-[#141210] text-[#F3EFEA] flex items-center justify-center p-5">
+        <div className="max-w-md w-full bg-[#1D1916] border border-[#342C26] rounded-2xl p-7 sm:p-8 shadow-2xl">
+          <div className="flex items-center justify-between mb-5">
+            <ChessHelperLogo className="w-12 h-12" />
+            <span className="inline-flex items-center gap-1.5 text-[11px] font-mono uppercase tracking-wider font-semibold text-[#5EA375] bg-[#16241B] border border-[#2A4735] px-2.5 py-1 rounded-full">
+              <ShieldCheck className="w-3.5 h-3.5" />
+              <span>Private Study</span>
             </span>
           </div>
-          <h1 className="font-serif text-3xl font-bold text-[#1F1E1B] mb-2">
+          <h1 className="font-serif text-3xl font-bold text-[#F3EFEA] mb-2">
             ChessHelper
           </h1>
-          <p className="text-sm text-[#5C584F] leading-relaxed mb-6">
+          <p className="text-sm text-[#A89E94] leading-relaxed mb-6">
             Sign in with your authorized Google account to load your cloud game archive, run Stockfish telemetry audits, and inspect blunders visually.
           </p>
 
           {authError && (
-            <div className="mb-4 p-3 rounded-lg bg-[#FBEAE8] border border-[#E0B4AF] text-xs text-[#8A2C22]">
+            <div className="mb-4 p-3 rounded-lg bg-[#331816] border border-[#6E2C27] text-xs text-[#F5A8A2]">
               {authError}
             </div>
           )}
 
           <button
             onClick={handleGoogleSignIn}
-            className="w-full flex items-center justify-center gap-2.5 bg-[#2C3E2D] hover:bg-[#223123] text-[#FAF8F4] font-medium text-sm py-3 px-4 rounded-xl transition cursor-pointer"
+            className="w-full flex items-center justify-center gap-2.5 bg-[#4E8B63] hover:bg-[#3F7552] text-[#F3EFEA] font-semibold text-sm py-3.5 px-4 rounded-xl transition cursor-pointer shadow-md"
           >
             <LogIn className="w-4 h-4" />
             <span>Sign in with Google</span>
@@ -1590,42 +1657,45 @@ EXACT JSON SCHEMA:
   const redArrowEnd = redToSq ? getSquareCenterPct(redToSq) : null;
 
   return (
-    <div className="min-h-screen bg-[#F5F2EB] text-[#1F1E1B] flex flex-col">
+    <div className="min-h-screen bg-[#141210] text-[#F3EFEA] flex flex-col pb-safe">
       {toast && (
-        <div className="fixed bottom-5 right-5 z-50 bg-[#2C3E2D] text-[#FAF8F4] text-xs font-medium px-4 py-2.5 rounded-xl shadow-lg">
+        <div className="fixed bottom-5 left-4 right-4 sm:left-auto sm:right-5 z-50 bg-[#25201C] border border-[#4E8B63] text-[#F3EFEA] text-xs font-medium px-4 py-3 rounded-xl shadow-2xl text-center sm:text-left">
           {toast}
         </div>
       )}
 
       {/* ==================================================================== */}
-      {/* TOP EDITORIAL HEADER                                                 */}
+      {/* TOP SMOKED WALNUT HEADER                                             */}
       {/* ==================================================================== */}
-      <header className="bg-[#FAF8F4] border-b border-[#D8D1C3] px-5 py-3 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-6">
-          <div>
-            <div className="flex items-center gap-2">
-              <h1 className="font-serif text-xl font-bold tracking-tight text-[#1F1E1B]">
-                ChessHelper
-              </h1>
-              <span className="inline-flex items-center gap-1 text-[10px] font-mono px-2 py-0.5 rounded-full bg-[#EFECE4] border border-[#D8D1C3] text-[#2C3E2D]">
-                <Cloud className="w-2.5 h-2.5" />
-                {loadingCloudLibrary ? 'Loading Cloud…' : cloudStatus}
-              </span>
+      <header className="bg-[#1B1714] border-b border-[#302923] px-3.5 sm:px-5 py-2.5 sm:py-3 flex flex-wrap items-center justify-between gap-2.5 sticky top-0 z-30">
+        <div className="flex items-center gap-3 sm:gap-5">
+          <div className="flex items-center gap-2.5">
+            <ChessHelperLogo className="w-9 h-9 shrink-0" />
+            <div>
+              <div className="flex items-center gap-2">
+                <h1 className="font-serif text-lg sm:text-xl font-bold tracking-tight text-[#F3EFEA]">
+                  ChessHelper
+                </h1>
+                <span className="hidden sm:inline-flex items-center gap-1 text-[10px] font-mono px-2 py-0.5 rounded-full bg-[#241F1B] border border-[#383029] text-[#6BB584]">
+                  <Cloud className="w-2.5 h-2.5" />
+                  {loadingCloudLibrary ? 'Loading…' : cloudStatus}
+                </span>
+              </div>
+              <p className="text-[11px] text-[#9E9388] truncate max-w-[170px] sm:max-w-none">
+                {savedChessComUser
+                  ? `${savedChessComUser} · ${games.length} games`
+                  : 'Connect Chess.com'}
+              </p>
             </div>
-            <p className="text-[11px] text-[#6B675E]">
-              {savedChessComUser
-                ? `Linked: ${savedChessComUser} · ${games.length} games saved`
-                : 'Attach your Chess.com username once to save all games'}
-            </p>
           </div>
 
-          <nav className="flex items-center bg-[#EFECE4] p-1 rounded-xl border border-[#DFD8C8]">
+          <nav className="hidden md:flex items-center bg-[#141210] p-1 rounded-xl border border-[#302923]">
             <button
               onClick={() => setActiveTab('review')}
               className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
                 activeTab === 'review'
-                  ? 'bg-[#FAF8F4] text-[#2C3E2D] shadow-xs'
-                  : 'text-[#6B675E] hover:text-[#1F1E1B]'
+                  ? 'bg-[#26201C] text-[#6BB584] border border-[#3B322B]'
+                  : 'text-[#9E9388] hover:text-[#F3EFEA]'
               }`}
             >
               <BookOpen className="w-3.5 h-3.5" />
@@ -1635,8 +1705,8 @@ EXACT JSON SCHEMA:
               onClick={() => setActiveTab('insights')}
               className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
                 activeTab === 'insights'
-                  ? 'bg-[#FAF8F4] text-[#2C3E2D] shadow-xs'
-                  : 'text-[#6B675E] hover:text-[#1F1E1B]'
+                  ? 'bg-[#26201C] text-[#6BB584] border border-[#3B322B]'
+                  : 'text-[#9E9388] hover:text-[#F3EFEA]'
               }`}
             >
               <TrendingUp className="w-3.5 h-3.5" />
@@ -1646,40 +1716,80 @@ EXACT JSON SCHEMA:
         </div>
 
         {/* Right Controls */}
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5 sm:gap-2">
+          <button
+            onClick={handleInstallAndroidApp}
+            className="flex items-center gap-1.5 bg-[#2A221B] hover:bg-[#362C23] text-[#E6A15C] border border-[#4A3A2C] px-2.5 sm:px-3 py-2 rounded-xl text-xs font-semibold transition cursor-pointer"
+            title="Install ChessHelper as an Android App"
+          >
+            <Smartphone className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Install App</span>
+          </button>
+
           {savedChessComUser && (
             <button
               onClick={() => syncAllChessComGames(savedChessComUser, false)}
               disabled={syncingGames}
-              className="flex items-center gap-1.5 bg-[#2C3E2D] hover:bg-[#223123] disabled:opacity-60 text-[#FAF8F4] px-3.5 py-2 rounded-xl text-xs font-semibold transition cursor-pointer"
+              className="flex items-center gap-1.5 bg-[#4E8B63] hover:bg-[#3F7552] disabled:opacity-60 text-[#F3EFEA] px-2.5 sm:px-3.5 py-2 rounded-xl text-xs font-semibold transition cursor-pointer"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${syncingGames ? 'animate-spin' : ''}`} />
-              <span>{syncingGames ? syncProgress || 'Syncing…' : 'Sync New Games'}</span>
+              <span className="hidden sm:inline">
+                {syncingGames ? syncProgress || 'Syncing…' : 'Sync'}
+              </span>
             </button>
           )}
 
           <button
             onClick={() => setShowImportModal(true)}
-            className="flex items-center gap-1.5 bg-[#EFECE4] hover:bg-[#E4DFD3] text-[#1F1E1B] border border-[#D8D1C3] px-3 py-2 rounded-xl text-xs font-semibold transition cursor-pointer"
+            className="flex items-center gap-1.5 bg-[#26201C] hover:bg-[#322A25] text-[#F3EFEA] border border-[#383029] px-2.5 sm:px-3 py-2 rounded-xl text-xs font-semibold transition cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" />
-            <span>{savedChessComUser ? 'Chess.com / PGN' : 'Connect Chess.com'}</span>
+            <span className="hidden sm:inline">
+              {savedChessComUser ? 'Chess.com' : 'Connect'}
+            </span>
           </button>
 
           <button
             onClick={() => setShowSettingsModal(true)}
-            className="flex items-center gap-1.5 bg-[#EFECE4] hover:bg-[#E4DFD3] text-[#1F1E1B] border border-[#D8D1C3] px-3 py-2 rounded-xl text-xs font-medium transition cursor-pointer"
+            className="flex items-center gap-1.5 bg-[#26201C] hover:bg-[#322A25] text-[#F3EFEA] border border-[#383029] p-2 sm:px-3 sm:py-2 rounded-xl text-xs font-medium transition cursor-pointer"
+            title="Worker Settings"
           >
             <Settings className="w-3.5 h-3.5" />
-            <span>Worker</span>
+            <span className="hidden md:inline">Worker</span>
           </button>
 
           <button
             onClick={handleSignOut}
             title={`Signed in as ${user.email}`}
-            className="flex items-center gap-1.5 bg-[#FAF8F4] hover:bg-[#EFECE4] text-[#6B675E] border border-[#D8D1C3] px-3 py-2 rounded-xl text-xs font-medium transition cursor-pointer"
+            className="flex items-center gap-1.5 bg-[#1B1714] hover:bg-[#26201C] text-[#9E9388] border border-[#302923] p-2 rounded-xl text-xs font-medium transition cursor-pointer"
           >
             <LogOut className="w-3.5 h-3.5" />
+          </button>
+        </div>
+
+        {/* Mobile View Switcher Bar */}
+        <div className="flex md:hidden w-full items-center gap-1.5 pt-1">
+          <button
+            onClick={() => setActiveTab('review')}
+            className={`flex-1 flex items-center justify-center gap-1.5 py-2 rounded-xl text-xs font-semibold border transition ${
+              activeTab === 'review'
+                ? 'bg-[#26201C] text-[#6BB584] border-[#4E8B63]'
+                : 'bg-[#141210] text-[#9E9388] border-[#2C2520]'
+            }`}
+          >
+            <BookOpen className="w-3.5 h-3.5" />
+            <span>Board Review</span>
+          </button>
+          <button
+            onClick={() => setActiveTab('insights')}
+            className={`flex-1 flex items-center justify-center gap-1.5 py-2 rounded-xl text-xs font-semibold border transition ${
+              activeTab === 'insights'
+                ? 'bg-[#26201C] text-[#6BB584] border-[#4E8B63]'
+                : 'bg-[#141210] text-[#9E9388] border-[#2C2520]'
+            }`}
+          >
+            <TrendingUp className="w-3.5 h-3.5" />
+            <span>AI Audit ({games.length})</span>
           </button>
         </div>
       </header>
@@ -1688,26 +1798,27 @@ EXACT JSON SCHEMA:
       {/* ONBOARDING BANNER IF NO GAMES SAVED YET                              */}
       {/* ==================================================================== */}
       {games.length === 0 && !loadingCloudLibrary && (
-        <div className="max-w-xl mx-auto my-12 bg-[#FAF8F4] border border-[#D8D1C3] rounded-2xl p-8 text-center shadow-xs">
-          <h2 className="font-serif text-2xl font-bold text-[#1F1E1B] mb-2">
+        <div className="max-w-xl mx-auto my-10 mx-4 sm:mx-auto bg-[#1D1916] border border-[#342C26] rounded-2xl p-6 sm:p-8 text-center shadow-xl">
+          <ChessHelperLogo className="w-14 h-14 mx-auto mb-4" />
+          <h2 className="font-serif text-2xl font-bold text-[#F3EFEA] mb-2">
             Connect Your Chess.com Account
           </h2>
-          <p className="text-xs text-[#5C584F] leading-relaxed mb-5">
+          <p className="text-xs text-[#A89E94] leading-relaxed mb-5">
             Enter your Chess.com username once to download your entire game history to your Firebase cloud database.
           </p>
-          <div className="flex gap-2 max-w-md mx-auto">
+          <div className="flex flex-col sm:flex-row gap-2 max-w-md mx-auto">
             <input
               type="text"
               value={usernameInput}
               onChange={(e) => setUsernameInput(e.target.value)}
               onKeyDown={(e) => e.key === 'Enter' && syncAllChessComGames(usernameInput, false)}
               placeholder="Your Chess.com username"
-              className="flex-1 bg-[#F5F2EB] border border-[#D8D1C3] rounded-xl px-3.5 py-2.5 text-xs text-[#1F1E1B]"
+              className="flex-1 bg-[#141210] border border-[#383029] rounded-xl px-3.5 py-3 text-xs text-[#F3EFEA]"
             />
             <button
               onClick={() => syncAllChessComGames(usernameInput, false)}
               disabled={syncingGames}
-              className="bg-[#2C3E2D] hover:bg-[#223123] disabled:opacity-50 text-[#FAF8F4] px-5 py-2.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+              className="bg-[#4E8B63] hover:bg-[#3F7552] disabled:opacity-50 text-[#F3EFEA] px-5 py-3 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
             >
               {syncingGames ? (
                 <Loader2 className="w-4 h-4 animate-spin" />
@@ -1718,8 +1829,73 @@ EXACT JSON SCHEMA:
             </button>
           </div>
           {syncProgress && (
-            <p className="mt-3 text-[11px] font-mono text-[#2C3E2D]">{syncProgress}</p>
+            <p className="mt-3 text-[11px] font-mono text-[#6BB584]">{syncProgress}</p>
           )}
+        </div>
+      )}
+
+      {/* ==================================================================== */}
+      {/* MOBILE SLIDE-OVER GAMES DRAWER                                       */}
+      {/* ==================================================================== */}
+      {mobileDrawerOpen && (
+        <div className="fixed inset-0 z-50 lg:hidden flex">
+          <div
+            className="fixed inset-0 bg-black/70"
+            onClick={() => setMobileDrawerOpen(false)}
+          />
+          <div className="relative z-10 w-[85%] max-w-sm bg-[#1B1714] border-r border-[#342C26] h-full p-4 flex flex-col">
+            <div className="flex items-center justify-between mb-3">
+              <h2 className="font-serif font-bold text-base text-[#F3EFEA]">
+                All Games ({games.length})
+              </h2>
+              <button
+                onClick={() => setMobileDrawerOpen(false)}
+                className="p-1.5 rounded-lg bg-[#26201C] text-[#A89E94]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <input
+              type="text"
+              value={gameFilter}
+              onChange={(e) => setGameFilter(e.target.value)}
+              placeholder="Filter opponent, opening, date…"
+              className="w-full mb-3 bg-[#141210] border border-[#342C26] rounded-xl px-3 py-2 text-xs text-[#F3EFEA]"
+            />
+            <div className="space-y-2 overflow-y-auto flex-1">
+              {filteredGames.map((g) => {
+                const isSelected = g.id === activeGame?.id;
+                return (
+                  <button
+                    key={g.id}
+                    onClick={() => {
+                      setSelectedGameId(g.id);
+                      setCurrentPly(0);
+                      setInspectedCard(null);
+                      setMoveExplanation('');
+                      setMobileDrawerOpen(false);
+                    }}
+                    className={`w-full text-left p-3 rounded-xl border transition ${
+                      isSelected
+                        ? 'bg-[#28221D] border-[#4E8B63]'
+                        : 'bg-[#161311] border-[#2C2520]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between text-xs font-semibold text-[#F3EFEA] mb-0.5">
+                      <span className="truncate">{g.white}</span>
+                      <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-[#2B241E] text-[#D98A3C]">
+                        {g.result}
+                      </span>
+                    </div>
+                    <div className="text-xs text-[#9E9388] truncate mb-1">vs. {g.black}</div>
+                    <div className="text-[10px] text-[#6BB584] truncate font-medium">
+                      {g.opening} · {g.date}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
         </div>
       )}
 
@@ -1727,17 +1903,36 @@ EXACT JSON SCHEMA:
       {/* VIEW 1: MOVE-BY-MOVE BOARD & DUAL RED/GREEN ARROWS                   */}
       {/* ==================================================================== */}
       {games.length > 0 && activeTab === 'review' && (
-        <main className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 grid grid-cols-1 lg:grid-cols-12 gap-6">
-          {/* LEFT COLUMN: SAVED GAMES LIBRARY (3 cols) */}
-          <aside className="lg:col-span-3 bg-[#FAF8F4] border border-[#D8D1C3] rounded-2xl p-4 flex flex-col max-h-[82vh]">
+        <main className="flex-1 max-w-7xl w-full mx-auto p-3.5 sm:p-6 grid grid-cols-1 lg:grid-cols-12 gap-4 sm:gap-6">
+          {/* Mobile Quick Game Switcher Bar */}
+          <div className="lg:hidden flex items-center justify-between gap-2 bg-[#1D1916] border border-[#342C26] rounded-xl p-2.5">
+            <div className="min-w-0 flex-1">
+              <div className="text-xs font-semibold text-[#F3EFEA] truncate">
+                {activeGame?.white} vs {activeGame?.black} ({activeGame?.result})
+              </div>
+              <div className="text-[11px] text-[#6BB584] truncate">
+                {activeGame?.opening} · {activeGame?.date}
+              </div>
+            </div>
+            <button
+              onClick={() => setMobileDrawerOpen(true)}
+              className="shrink-0 flex items-center gap-1.5 bg-[#2A231E] border border-[#3F352E] text-[#F3EFEA] px-3 py-2 rounded-lg text-xs font-semibold"
+            >
+              <ListFilter className="w-3.5 h-3.5 text-[#D98A3C]" />
+              <span>Games ({games.length})</span>
+            </button>
+          </div>
+
+          {/* LEFT COLUMN: SAVED GAMES LIBRARY (Desktop 3 cols) */}
+          <aside className="hidden lg:flex lg:col-span-3 bg-[#1D1916] border border-[#302923] rounded-2xl p-4 flex-col max-h-[82vh]">
             <div className="flex items-center justify-between mb-2">
-              <h2 className="font-serif font-bold text-sm text-[#1F1E1B]">
+              <h2 className="font-serif font-bold text-sm text-[#F3EFEA]">
                 All Games ({games.length})
               </h2>
               <button
                 onClick={() => syncAllChessComGames(savedChessComUser, false)}
                 disabled={syncingGames}
-                className="text-[11px] text-[#2C3E2D] hover:underline flex items-center gap-1 cursor-pointer"
+                className="text-[11px] text-[#6BB584] hover:underline flex items-center gap-1 cursor-pointer"
               >
                 <RefreshCw className={`w-3 h-3 ${syncingGames ? 'animate-spin' : ''}`} />
                 <span>Update</span>
@@ -1749,7 +1944,7 @@ EXACT JSON SCHEMA:
               value={gameFilter}
               onChange={(e) => setGameFilter(e.target.value)}
               placeholder="Filter opponent, opening, date…"
-              className="w-full mb-2.5 bg-[#F5F2EB] border border-[#DFD8C8] rounded-lg px-2.5 py-1.5 text-xs text-[#1F1E1B]"
+              className="w-full mb-2.5 bg-[#141210] border border-[#302923] rounded-lg px-2.5 py-1.5 text-xs text-[#F3EFEA]"
             />
 
             <div className="space-y-2 overflow-y-auto pr-1 flex-1">
@@ -1766,26 +1961,26 @@ EXACT JSON SCHEMA:
                     }}
                     className={`w-full text-left p-3 rounded-xl border transition cursor-pointer ${
                       isSelected
-                        ? 'bg-[#EFECE4] border-[#2C3E2D]'
-                        : 'bg-[#FAF8F4] border-[#E5DFD2] hover:bg-[#F5F2EB]'
+                        ? 'bg-[#28221D] border-[#4E8B63]'
+                        : 'bg-[#161311] border-[#2A241F] hover:bg-[#221D19]'
                     }`}
                   >
-                    <div className="flex items-center justify-between text-xs font-semibold text-[#1F1E1B] mb-0.5">
+                    <div className="flex items-center justify-between text-xs font-semibold text-[#F3EFEA] mb-0.5">
                       <span className="truncate">{g.white}</span>
-                      <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-[#E4DFD3]">
+                      <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-[#2B241E] text-[#D98A3C]">
                         {g.result}
                       </span>
                     </div>
-                    <div className="text-xs text-[#5C584F] truncate mb-1">
+                    <div className="text-xs text-[#9E9388] truncate mb-1">
                       vs. {g.black}
                     </div>
-                    <div className="text-[10px] text-[#2C3E2D] truncate mb-1 font-medium">
+                    <div className="text-[10px] text-[#6BB584] truncate mb-1 font-medium">
                       {g.opening}
                     </div>
-                    <div className="flex items-center justify-between text-[10px] text-[#7A756B] font-mono">
+                    <div className="flex items-center justify-between text-[10px] text-[#7D7369] font-mono">
                       <span>{g.date}</span>
                       {g.analyzed ? (
-                        <span className="text-[#2C3E2D] font-semibold">
+                        <span className="text-[#6BB584] font-semibold">
                           {g.blunders}B · {g.mistakes}M
                         </span>
                       ) : (
@@ -1800,31 +1995,30 @@ EXACT JSON SCHEMA:
 
           {/* CENTER COLUMN: INTERACTIVE CHESSBOARD & RED/GREEN ARROWS (5 cols) */}
           <section className="lg:col-span-5 flex flex-col items-center">
-            {/* Active Insight Card Banner if inspecting a blunder from the Audit tab */}
             {inspectedCard && (
-              <div className="w-full max-w-[460px] mb-2 p-2.5 rounded-xl bg-[#EFECE4] border border-[#2C3E2D] flex items-center justify-between gap-2 text-xs">
+              <div className="w-full max-w-[460px] mb-2 p-2.5 rounded-xl bg-[#241F1B] border border-[#4E8B63] flex items-center justify-between gap-2 text-xs">
                 <div className="truncate">
-                  <span className="font-bold text-[#8A2C22]">Red: {inspectedCard.badMove}</span>
+                  <span className="font-bold text-[#F27D74]">Red: {inspectedCard.badMove}</span>
                   {' · '}
-                  <span className="font-bold text-[#1B5E20]">Green: {inspectedCard.bestMove}</span>
+                  <span className="font-bold text-[#6BB584]">Green: {inspectedCard.bestMove}</span>
                 </div>
                 <button
                   onClick={() => setInspectedCard(null)}
-                  className="text-[11px] underline text-[#5C584F] hover:text-[#1F1E1B] shrink-0 cursor-pointer"
+                  className="text-[11px] underline text-[#A89E94] hover:text-[#F3EFEA] shrink-0 cursor-pointer"
                 >
                   Exit FEN Pin
                 </button>
               </div>
             )}
 
-            <div className="w-full max-w-[460px] flex items-center justify-between px-2 py-1.5 text-xs font-semibold text-[#1F1E1B]">
-              <span>
+            <div className="w-full max-w-[460px] flex items-center justify-between px-1 py-1.5 text-xs font-semibold text-[#F3EFEA]">
+              <span className="truncate">
                 {flipped ? activeGame?.white : activeGame?.black}{' '}
-                <span className="text-[#7A756B] font-mono font-normal">
+                <span className="text-[#8E8378] font-mono font-normal">
                   ({flipped ? activeGame?.whiteElo || '—' : activeGame?.blackElo || '—'})
                 </span>
               </span>
-              <span className="font-mono text-xs px-2 py-0.5 rounded bg-[#FAF8F4] border border-[#D8D1C3]">
+              <span className="font-mono text-xs px-2 py-0.5 rounded bg-[#1D1916] border border-[#342C26] text-[#E6A15C]">
                 {inspectedCard
                   ? `Swing: ${inspectedCard.evalSwing}`
                   : currentFrame?.mate !== null
@@ -1833,8 +2027,8 @@ EXACT JSON SCHEMA:
               </span>
             </div>
 
-            {/* Classic Tournament Board */}
-            <div className="relative w-full max-w-[460px] aspect-square rounded-xl overflow-hidden border-4 border-[#4A3B2C] shadow-md select-none">
+            {/* Smoked Walnut & Birch Tournament Board */}
+            <div className="relative w-full max-w-[460px] aspect-square rounded-xl overflow-hidden border-[3px] border-[#3D332B] shadow-2xl select-none">
               <div className="grid grid-cols-8 grid-rows-8 w-full h-full">
                 {ranks.map((r, rIdx) =>
                   files.map((c, cIdx) => {
@@ -1849,17 +2043,17 @@ EXACT JSON SCHEMA:
                       <div
                         key={sqName}
                         className={`relative flex items-center justify-center ${
-                          isDark ? 'bg-[#739552]' : 'bg-[#EBECD0]'
+                          isDark ? 'bg-[#6B533E]' : 'bg-[#D6C7B2]'
                         }`}
                       >
                         {isLastMove && (
-                          <div className="absolute inset-0 bg-[#F5F682]/55 pointer-events-none" />
+                          <div className="absolute inset-0 bg-[#E6A15C]/45 pointer-events-none" />
                         )}
 
                         {cIdx === 0 && (
                           <span
                             className={`absolute top-0.5 left-1 text-[10px] font-mono font-bold ${
-                              isDark ? 'text-[#EBECD0]' : 'text-[#739552]'
+                              isDark ? 'text-[#D6C7B2]' : 'text-[#6B533E]'
                             }`}
                           >
                             {8 - r}
@@ -1869,7 +2063,7 @@ EXACT JSON SCHEMA:
                         {rIdx === 7 && (
                           <span
                             className={`absolute bottom-0.5 right-1 text-[10px] font-mono font-bold ${
-                              isDark ? 'text-[#EBECD0]' : 'text-[#739552]'
+                              isDark ? 'text-[#D6C7B2]' : 'text-[#6B533E]'
                             }`}
                           >
                             {String.fromCharCode(97 + c)}
@@ -1878,10 +2072,10 @@ EXACT JSON SCHEMA:
 
                         {piece && (
                           <span
-                            className={`relative z-10 text-4xl sm:text-[44px] leading-none drop-shadow-xs ${
+                            className={`relative z-10 text-[38px] sm:text-[44px] leading-none ${
                               isWhitePiece(piece)
-                                ? 'text-white [text-shadow:0_1px_2px_rgba(0,0,0,0.75)]'
-                                : 'text-[#1C1B18]'
+                                ? 'text-[#FAF7F2] [text-shadow:0_2px_3px_rgba(0,0,0,0.85)]'
+                                : 'text-[#181512] [text-shadow:0_1px_1px_rgba(255,255,255,0.2)]'
                             }`}
                           >
                             {PIECE_UNICODE[piece]}
@@ -1908,7 +2102,7 @@ EXACT JSON SCHEMA:
                       refY="2"
                       orient="auto"
                     >
-                      <polygon points="0 0, 4 2, 0 4" fill="#C62828" opacity="0.92" />
+                      <polygon points="0 0, 4 2, 0 4" fill="#E53935" opacity="0.95" />
                     </marker>
                     <marker
                       id="greenArrowHead"
@@ -1918,7 +2112,7 @@ EXACT JSON SCHEMA:
                       refY="2"
                       orient="auto"
                     >
-                      <polygon points="0 0, 4 2, 0 4" fill="#1B5E20" opacity="0.95" />
+                      <polygon points="0 0, 4 2, 0 4" fill="#43A047" opacity="0.95" />
                     </marker>
                   </defs>
 
@@ -1928,9 +2122,9 @@ EXACT JSON SCHEMA:
                       y1={redArrowStart.y}
                       x2={redArrowEnd.x}
                       y2={redArrowEnd.y}
-                      stroke="#C62828"
-                      strokeWidth="2.0"
-                      strokeOpacity="0.9"
+                      stroke="#E53935"
+                      strokeWidth="2.1"
+                      strokeOpacity="0.92"
                       markerEnd="url(#redArrowHead)"
                     />
                   )}
@@ -1941,8 +2135,8 @@ EXACT JSON SCHEMA:
                       y1={greenArrowStart.y}
                       x2={greenArrowEnd.x}
                       y2={greenArrowEnd.y}
-                      stroke="#1B5E20"
-                      strokeWidth="2.0"
+                      stroke="#43A047"
+                      strokeWidth="2.1"
                       strokeOpacity="0.95"
                       markerEnd="url(#greenArrowHead)"
                     />
@@ -1951,30 +2145,30 @@ EXACT JSON SCHEMA:
               )}
             </div>
 
-            <div className="w-full max-w-[460px] flex items-center justify-between px-2 py-1.5 text-xs font-semibold text-[#1F1E1B]">
-              <span>
+            <div className="w-full max-w-[460px] flex items-center justify-between px-1 py-1.5 text-xs font-semibold text-[#F3EFEA]">
+              <span className="truncate">
                 {flipped ? activeGame?.black : activeGame?.white}{' '}
-                <span className="text-[#7A756B] font-mono font-normal">
+                <span className="text-[#8E8378] font-mono font-normal">
                   ({flipped ? activeGame?.blackElo || '—' : activeGame?.whiteElo || '—'})
                 </span>
               </span>
               <button
                 onClick={() => setFlipped((f) => !f)}
-                className="text-[11px] text-[#5C584F] hover:text-[#1F1E1B] underline cursor-pointer"
+                className="text-[11px] text-[#A89E94] hover:text-[#F3EFEA] underline cursor-pointer"
               >
                 Flip board
               </button>
             </div>
 
-            {/* Playback & Stockfish Scan Toolbar */}
-            <div className="w-full max-w-[460px] mt-2 bg-[#FAF8F4] border border-[#D8D1C3] rounded-xl p-2.5 flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1">
+            {/* Thumb-Friendly Playback & Stockfish Scan Toolbar */}
+            <div className="w-full max-w-[460px] mt-1.5 bg-[#1D1916] border border-[#342C26] rounded-xl p-2 flex items-center justify-between gap-1.5">
+              <div className="flex items-center gap-0.5 sm:gap-1">
                 <button
                   onClick={() => {
                     setInspectedCard(null);
                     setCurrentPly(0);
                   }}
-                  className="p-2 rounded-lg hover:bg-[#EFECE4] text-[#1F1E1B]"
+                  className="p-2.5 sm:p-2 rounded-lg hover:bg-[#2A231E] active:bg-[#332B25] text-[#F3EFEA]"
                   title="Start of game"
                 >
                   <SkipBack className="w-4 h-4" />
@@ -1984,13 +2178,13 @@ EXACT JSON SCHEMA:
                     setInspectedCard(null);
                     setCurrentPly((p) => Math.max(0, p - 1));
                   }}
-                  className="p-2 rounded-lg hover:bg-[#EFECE4] text-[#1F1E1B]"
+                  className="p-2.5 sm:p-2 rounded-lg hover:bg-[#2A231E] active:bg-[#332B25] text-[#F3EFEA]"
                   title="Previous move"
                 >
                   <ChevronLeft className="w-4 h-4" />
                 </button>
-                <span className="font-mono text-xs px-2 text-[#5C584F]">
-                  {currentPly} / {(activeGame?.frames.length || 1) - 1}
+                <span className="font-mono text-xs px-1.5 text-[#9E9388]">
+                  {currentPly}/{(activeGame?.frames.length || 1) - 1}
                 </span>
                 <button
                   onClick={() => {
@@ -1999,7 +2193,7 @@ EXACT JSON SCHEMA:
                       Math.min((activeGame?.frames.length || 1) - 1, p + 1)
                     );
                   }}
-                  className="p-2 rounded-lg hover:bg-[#EFECE4] text-[#1F1E1B]"
+                  className="p-2.5 sm:p-2 rounded-lg hover:bg-[#2A231E] active:bg-[#332B25] text-[#F3EFEA]"
                   title="Next move"
                 >
                   <ChevronRight className="w-4 h-4" />
@@ -2009,7 +2203,7 @@ EXACT JSON SCHEMA:
                     setInspectedCard(null);
                     setCurrentPly((activeGame?.frames.length || 1) - 1);
                   }}
-                  className="p-2 rounded-lg hover:bg-[#EFECE4] text-[#1F1E1B]"
+                  className="p-2.5 sm:p-2 rounded-lg hover:bg-[#2A231E] active:bg-[#332B25] text-[#F3EFEA]"
                   title="End of game"
                 >
                   <SkipForward className="w-4 h-4" />
@@ -2019,12 +2213,12 @@ EXACT JSON SCHEMA:
               <button
                 onClick={analyzeActiveGameWithStockfish}
                 disabled={!!analyzingProgress}
-                className="bg-[#2C3E2D] hover:bg-[#223123] disabled:opacity-60 text-[#FAF8F4] text-xs font-semibold px-3.5 py-2 rounded-lg flex items-center gap-1.5 transition cursor-pointer"
+                className="bg-[#4E8B63] hover:bg-[#3F7552] disabled:opacity-60 text-[#F3EFEA] text-xs font-semibold px-3 py-2.5 sm:py-2 rounded-lg flex items-center gap-1.5 transition cursor-pointer shrink-0"
               >
                 <Cpu className={`w-3.5 h-3.5 ${analyzingProgress ? 'animate-spin' : ''}`} />
                 <span>
                   {analyzingProgress
-                    ? `Stockfish ${analyzingProgress.current}/${analyzingProgress.total}`
+                    ? `${analyzingProgress.current}/${analyzingProgress.total}`
                     : 'Stockfish Scan'}
                 </span>
               </button>
@@ -2032,14 +2226,14 @@ EXACT JSON SCHEMA:
           </section>
 
           {/* RIGHT COLUMN: MOVE SHEET & ANALYTICAL COACH BREAKDOWN (4 cols) */}
-          <section className="lg:col-span-4 flex flex-col gap-4 max-h-[82vh]">
-            <div className="bg-[#FAF8F4] border border-[#D8D1C3] rounded-2xl p-4 flex-1 overflow-y-auto min-h-[200px]">
+          <section className="lg:col-span-4 flex flex-col gap-4 lg:max-h-[82vh]">
+            <div className="bg-[#1D1916] border border-[#302923] rounded-2xl p-4 flex-1 overflow-y-auto max-h-56 lg:max-h-none min-h-[160px]">
               <div className="flex items-center justify-between mb-2.5">
-                <h3 className="font-serif font-bold text-sm text-[#1F1E1B]">
+                <h3 className="font-serif font-bold text-sm text-[#F3EFEA]">
                   Move Sheet
                 </h3>
                 {activeGame?.engineUsed && (
-                  <span className="text-[10px] font-mono text-[#2C3E2D] bg-[#EBF3EB] px-2 py-0.5 rounded">
+                  <span className="text-[10px] font-mono text-[#6BB584] bg-[#16241B] border border-[#2A4735] px-2 py-0.5 rounded">
                     {activeGame.engineUsed}
                   </span>
                 )}
@@ -2059,14 +2253,14 @@ EXACT JSON SCHEMA:
                         setCurrentPly(frame.ply);
                         setMoveExplanation('');
                       }}
-                      className={`flex items-center justify-between px-2.5 py-1.5 rounded-lg text-left transition cursor-pointer ${
+                      className={`flex items-center justify-between px-2.5 py-2 sm:py-1.5 rounded-lg text-left transition cursor-pointer ${
                         isActive
-                          ? 'bg-[#2C3E2D] text-[#FAF8F4] font-semibold'
-                          : 'hover:bg-[#EFECE4] text-[#1F1E1B]'
+                          ? 'bg-[#4E8B63] text-[#F3EFEA] font-semibold'
+                          : 'hover:bg-[#28221D] text-[#D8CFC6]'
                       }`}
                     >
                       <span>
-                        <span className="opacity-60 mr-1.5">
+                        <span className="opacity-55 mr-1.5">
                           {isWhite ? `${moveNum}.` : `${moveNum}...`}
                         </span>
                         {frame.san}
@@ -2078,12 +2272,12 @@ EXACT JSON SCHEMA:
                         </span>
                       )}
                       {frame.tag === 'mistake' && (
-                        <span className="text-[10px] px-1.5 rounded bg-[#EF6C00] text-white">
+                        <span className="text-[10px] px-1.5 rounded bg-[#D98A3C] text-white">
                           ?
                         </span>
                       )}
                       {frame.tag === 'great' && (
-                        <span className="text-[10px] px-1.5 rounded bg-[#2E7D32] text-white">
+                        <span className="text-[10px] px-1.5 rounded bg-[#388E3C] text-white">
                           !
                         </span>
                       )}
@@ -2094,16 +2288,16 @@ EXACT JSON SCHEMA:
             </div>
 
             {/* Coach Panel */}
-            <div className="bg-[#FAF8F4] border border-[#D8D1C3] rounded-2xl p-4 flex flex-col gap-3">
+            <div className="bg-[#1D1916] border border-[#302923] rounded-2xl p-4 flex flex-col gap-3">
               <div className="flex items-center justify-between">
-                <div className="flex items-center gap-1.5 text-[#2C3E2D]">
+                <div className="flex items-center gap-1.5 text-[#6BB584]">
                   <Sparkles className="w-4 h-4" />
                   <h3 className="font-serif font-bold text-sm">Position Breakdown</h3>
                 </div>
                 <button
                   onClick={handleExplainCurrentMove}
                   disabled={loadingMoveExplain}
-                  className="bg-[#2C3E2D] hover:bg-[#223123] disabled:opacity-50 text-[#FAF8F4] text-xs font-semibold px-3 py-1.5 rounded-lg flex items-center gap-1.5 transition cursor-pointer"
+                  className="bg-[#4E8B63] hover:bg-[#3F7552] disabled:opacity-50 text-[#F3EFEA] text-xs font-semibold px-3 py-1.5 rounded-lg flex items-center gap-1.5 transition cursor-pointer"
                 >
                   {loadingMoveExplain ? (
                     <>
@@ -2117,12 +2311,12 @@ EXACT JSON SCHEMA:
               </div>
 
               {(inspectedCard || currentFrame?.bestMove) && (
-                <div className="p-2.5 rounded-xl bg-[#EBF3EB] border border-[#C3D9C4] text-xs text-[#1E3A20]">
-                  <span className="inline-block w-2 h-2 rounded-full bg-[#C62828] mr-1.5" />
+                <div className="p-2.5 rounded-xl bg-[#16241B] border border-[#2A4735] text-xs text-[#C8E6D0]">
+                  <span className="inline-block w-2 h-2 rounded-full bg-[#E53935] mr-1.5" />
                   <strong>Played:</strong>{' '}
                   <span className="font-mono">{inspectedCard?.badMove || currentFrame?.san}</span>
                   {'   '}
-                  <span className="inline-block w-2 h-2 rounded-full bg-[#1B5E20] ml-2 mr-1.5" />
+                  <span className="inline-block w-2 h-2 rounded-full bg-[#43A047] ml-2 mr-1.5" />
                   <strong>Best:</strong>{' '}
                   <span className="font-mono font-bold">
                     {inspectedCard?.bestMove || currentFrame?.bestMove?.san}
@@ -2130,9 +2324,9 @@ EXACT JSON SCHEMA:
                 </div>
               )}
 
-              <div className="text-[13px] text-[#1F1E1B] leading-7 whitespace-pre-wrap max-h-60 overflow-y-auto bg-[#F5F2EB] p-3.5 rounded-xl border border-[#E5DFD2]">
+              <div className="text-[13px] text-[#E6DFD6] leading-7 whitespace-pre-wrap max-h-60 overflow-y-auto bg-[#141210] p-3.5 rounded-xl border border-[#2C2520]">
                 {moveExplanation ||
-                  'Click any card in "Stockfish + AI Audit" to load its exact FEN with Red/Green arrows here, or click "Analyze Position" on any move.'}
+                  'Click any card in "AI Audit" to load its exact FEN with Red/Green arrows here, or tap "Analyze Position" on any move.'}
               </div>
             </div>
           </section>
@@ -2143,23 +2337,22 @@ EXACT JSON SCHEMA:
       {/* VIEW 2: STOCKFISH TELEMETRY AGGREGATOR + CLICKABLE JSON BLUNDER CARDS */}
       {/* ==================================================================== */}
       {games.length > 0 && activeTab === 'insights' && (
-        <main className="flex-1 max-w-5xl w-full mx-auto p-6 space-y-6">
-          {/* Header & Trigger Card */}
-          <div className="bg-[#FAF8F4] border border-[#D8D1C3] rounded-2xl p-6 shadow-xs">
+        <main className="flex-1 max-w-5xl w-full mx-auto p-4 sm:p-6 space-y-5 sm:space-y-6">
+          <div className="bg-[#1D1916] border border-[#302923] rounded-2xl p-5 sm:p-6 shadow-lg">
             <div className="flex flex-wrap items-center justify-between gap-4">
               <div>
-                <h2 className="font-serif text-2xl font-bold text-[#1F1E1B]">
+                <h2 className="font-serif text-xl sm:text-2xl font-bold text-[#F3EFEA]">
                   15-Game Stockfish Telemetry &amp; Blunder Cards
                 </h2>
-                <p className="text-xs text-[#5C584F] mt-1">
-                  Aggregates Stockfish evaluations across your last {Math.min(games.length, 15)} games (Opening leak rates, worst blunders by phase, and missed tactics) into interactive board cards.
+                <p className="text-xs text-[#9E9388] mt-1">
+                  Aggregates Stockfish evaluations across your last {Math.min(games.length, 15)} games into an overall style profile, strengths/weaknesses, and interactive board cards.
                 </p>
               </div>
 
               <button
                 onClick={handleRunStructuredAudit}
                 disabled={loadingLongTerm || games.length === 0}
-                className="bg-[#2C3E2D] hover:bg-[#223123] disabled:opacity-50 text-[#FAF8F4] text-xs font-semibold px-4 py-2.5 rounded-xl flex items-center gap-2 transition cursor-pointer"
+                className="w-full sm:w-auto justify-center bg-[#4E8B63] hover:bg-[#3F7552] disabled:opacity-50 text-[#F3EFEA] text-xs font-semibold px-4 py-3 sm:py-2.5 rounded-xl flex items-center gap-2 transition cursor-pointer"
               >
                 {loadingLongTerm ? (
                   <>
@@ -2176,45 +2369,45 @@ EXACT JSON SCHEMA:
             </div>
 
             {insightError && (
-              <div className="mt-4 p-3 rounded-xl bg-[#FBEAE8] border border-[#E0B4AF] text-xs text-[#8A2C22]">
+              <div className="mt-4 p-3 rounded-xl bg-[#331816] border border-[#6E2C27] text-xs text-[#F5A8A2]">
                 {insightError}
               </div>
             )}
           </div>
 
-          {/* OVERALL PLAYING STYLE PROFILE (Analytical, Telemetry-Grounded) */}
+          {/* OVERALL PLAYING STYLE PROFILE */}
           {styleProfile && (
-            <div className="bg-[#FAF8F4] border border-[#D8D1C3] rounded-2xl p-6 shadow-xs space-y-5">
-              <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[#E5DFD2] pb-4">
+            <div className="bg-[#1D1916] border border-[#302923] rounded-2xl p-5 sm:p-6 shadow-lg space-y-5">
+              <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[#2E2722] pb-4">
                 <div>
-                  <span className="text-[10px] font-mono uppercase tracking-wider px-2.5 py-0.5 rounded bg-[#EFECE4] text-[#2C3E2D] font-semibold">
+                  <span className="text-[10px] font-mono uppercase tracking-wider px-2.5 py-0.5 rounded bg-[#16241B] border border-[#2A4735] text-[#6BB584] font-semibold">
                     AI Coach: Overall Game Style &amp; Diagnosis
                   </span>
-                  <h3 className="font-serif text-xl font-bold text-[#1F1E1B] mt-2">
+                  <h3 className="font-serif text-xl font-bold text-[#F3EFEA] mt-2">
                     {styleProfile.archetype}
                   </h3>
-                  <p className="text-[13px] text-[#2C2A25] leading-6 mt-1.5 max-w-3xl">
+                  <p className="text-[13px] text-[#D8CFC6] leading-6 mt-1.5 max-w-3xl">
                     {styleProfile.summary}
                   </p>
                 </div>
 
                 {telemetryDossier?.styleTelemetry && (
                   <div className="flex flex-wrap gap-2 text-[11px] font-mono">
-                    <div className="bg-[#F5F2EB] border border-[#E5DFD2] px-3 py-2 rounded-xl">
-                      <div className="text-[#6B675E] text-[10px]">Forcing Moves</div>
-                      <div className="font-bold text-[#1F1E1B]">
+                    <div className="bg-[#141210] border border-[#2E2722] px-3 py-2 rounded-xl">
+                      <div className="text-[#8E8378] text-[10px]">Forcing Moves</div>
+                      <div className="font-bold text-[#F3EFEA]">
                         {telemetryDossier.styleTelemetry.forcingMoveRatePct}% captures/checks
                       </div>
                     </div>
-                    <div className="bg-[#F5F2EB] border border-[#E5DFD2] px-3 py-2 rounded-xl">
-                      <div className="text-[#6B675E] text-[10px]">Avg Length</div>
-                      <div className="font-bold text-[#1F1E1B]">
+                    <div className="bg-[#141210] border border-[#2E2722] px-3 py-2 rounded-xl">
+                      <div className="text-[#8E8378] text-[10px]">Avg Length</div>
+                      <div className="font-bold text-[#F3EFEA]">
                         {telemetryDossier.styleTelemetry.avgGameLengthMoves} moves
                       </div>
                     </div>
-                    <div className="bg-[#F5F2EB] border border-[#E5DFD2] px-3 py-2 rounded-xl">
-                      <div className="text-[#6B675E] text-[10px]">+2.0 Conversion</div>
-                      <div className="font-bold text-[#1F1E1B]">
+                    <div className="bg-[#141210] border border-[#2E2722] px-3 py-2 rounded-xl">
+                      <div className="text-[#8E8378] text-[10px]">+2.0 Conversion</div>
+                      <div className="font-bold text-[#E6A15C]">
                         {telemetryDossier.styleTelemetry.winningAdvantageConversion}
                       </div>
                     </div>
@@ -2222,25 +2415,24 @@ EXACT JSON SCHEMA:
                 )}
               </div>
 
-              {/* Strengths & Weaknesses Two-Column Breakdown */}
               {(Array.isArray(styleProfile.strengths) || Array.isArray(styleProfile.weaknesses)) && (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  <div className="bg-[#EBF3EB] border border-[#C3D9C4] rounded-xl p-4">
-                    <div className="text-xs font-mono font-bold text-[#1B5E20] uppercase tracking-wide mb-2">
+                  <div className="bg-[#15211A] border border-[#274232] rounded-xl p-4">
+                    <div className="text-xs font-mono font-bold text-[#6BB584] uppercase tracking-wide mb-2">
                       Core Strengths
                     </div>
-                    <ul className="space-y-2 text-[13px] text-[#1E3A20] leading-6 list-disc pl-4">
+                    <ul className="space-y-2 text-[13px] text-[#D2E8D9] leading-6 list-disc pl-4">
                       {(styleProfile.strengths || []).map((item, idx) => (
                         <li key={idx}>{item}</li>
                       ))}
                     </ul>
                   </div>
 
-                  <div className="bg-[#FBEAE8] border border-[#E0B4AF] rounded-xl p-4">
-                    <div className="text-xs font-mono font-bold text-[#8A2C22] uppercase tracking-wide mb-2">
+                  <div className="bg-[#291715] border border-[#542824] rounded-xl p-4">
+                    <div className="text-xs font-mono font-bold text-[#F27D74] uppercase tracking-wide mb-2">
                       Key Weaknesses
                     </div>
-                    <ul className="space-y-2 text-[13px] text-[#5E1C15] leading-6 list-disc pl-4">
+                    <ul className="space-y-2 text-[13px] text-[#F5D2CF] leading-6 list-disc pl-4">
                       {(styleProfile.weaknesses || []).map((item, idx) => (
                         <li key={idx}>{item}</li>
                       ))}
@@ -2249,13 +2441,12 @@ EXACT JSON SCHEMA:
                 </div>
               )}
 
-              {/* Concrete Improvement Tips */}
               {Array.isArray(styleProfile.improvementTips) && styleProfile.improvementTips.length > 0 && (
-                <div className="bg-[#F5F2EB] border border-[#D8D1C3] rounded-xl p-4">
-                  <div className="text-xs font-mono font-bold text-[#2C3E2D] uppercase tracking-wide mb-2">
+                <div className="bg-[#141210] border border-[#2E2722] rounded-xl p-4">
+                  <div className="text-xs font-mono font-bold text-[#E6A15C] uppercase tracking-wide mb-2">
                     Actionable Improvement Tips
                   </div>
-                  <ol className="space-y-2 text-[13px] text-[#1F1E1B] leading-6 list-decimal pl-5">
+                  <ol className="space-y-2 text-[13px] text-[#E6DFD6] leading-6 list-decimal pl-5">
                     {styleProfile.improvementTips.map((tip, idx) => (
                       <li key={idx}>{tip}</li>
                     ))}
@@ -2268,12 +2459,12 @@ EXACT JSON SCHEMA:
                   {styleProfile.pillars.map((pillar, i) => (
                     <div
                       key={i}
-                      className="bg-[#F5F2EB] border border-[#E5DFD2] rounded-xl p-4"
+                      className="bg-[#141210] border border-[#2E2722] rounded-xl p-4"
                     >
-                      <div className="text-xs font-mono font-bold text-[#2C3E2D] uppercase tracking-wide mb-1.5">
+                      <div className="text-xs font-mono font-bold text-[#6BB584] uppercase tracking-wide mb-1.5">
                         {pillar.label}
                       </div>
-                      <p className="text-[13px] text-[#1F1E1B] leading-6">
+                      <p className="text-[13px] text-[#D8CFC6] leading-6">
                         {pillar.finding}
                       </p>
                     </div>
@@ -2282,55 +2473,55 @@ EXACT JSON SCHEMA:
               )}
 
               {styleProfile.primaryLeak && (
-                <div className="bg-[#FBEAE8] border border-[#E0B4AF] rounded-xl px-4 py-3 text-xs text-[#8A2C22] flex items-start gap-2">
+                <div className="bg-[#291715] border border-[#542824] rounded-xl px-4 py-3 text-xs text-[#F27D74] flex items-start gap-2">
                   <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
                   <div>
                     <strong className="font-mono uppercase mr-1.5">Primary Rating Leak:</strong>
-                    <span className="text-[13px] text-[#5E1C15]">{styleProfile.primaryLeak}</span>
+                    <span className="text-[13px] text-[#F5D2CF]">{styleProfile.primaryLeak}</span>
                   </div>
                 </div>
               )}
             </div>
           )}
 
-          {/* OPENING LEAK RATE TABLE (Pre-computed Stockfish Telemetry) */}
+          {/* OPENING LEAK RATE TABLE */}
           {telemetryDossier?.openingLeakRates?.length > 0 && (
-            <div className="bg-[#FAF8F4] border border-[#D8D1C3] rounded-2xl p-6 shadow-xs">
-              <h3 className="font-serif text-lg font-bold text-[#1F1E1B] mb-1">
+            <div className="bg-[#1D1916] border border-[#302923] rounded-2xl p-5 sm:p-6 shadow-lg">
+              <h3 className="font-serif text-lg font-bold text-[#F3EFEA] mb-1">
                 Opening Leak Rate (First 10 Moves)
               </h3>
-              <p className="text-xs text-[#5C584F] mb-4">
-                Calculated directly by Stockfish across your last {telemetryDossier.gamesAnalyzed} games. Higher centipawn loss indicates early structural or tactical leaks.
+              <p className="text-xs text-[#9E9388] mb-4">
+                Calculated directly by Stockfish across your last {telemetryDossier.gamesAnalyzed} games.
               </p>
 
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse text-xs">
                   <thead>
-                    <tr className="border-b border-[#D8D1C3] text-[#5C584F] font-mono text-[11px]">
+                    <tr className="border-b border-[#302923] text-[#8E8378] font-mono text-[11px]">
                       <th className="py-2 pr-4">Opening</th>
                       <th className="py-2 px-3">Color</th>
                       <th className="py-2 px-3">Record</th>
                       <th className="py-2 px-3">Win %</th>
-                      <th className="py-2 pl-3">Avg CP Loss (Moves 1–10)</th>
+                      <th className="py-2 pl-3">Avg CP Loss (1–10)</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-[#E5DFD2]">
+                  <tbody className="divide-y divide-[#28221D]">
                     {telemetryDossier.openingLeakRates.map((row, idx) => (
-                      <tr key={idx} className="hover:bg-[#F5F2EB]">
-                        <td className="py-2.5 pr-4 font-semibold text-[#1F1E1B]">
+                      <tr key={idx} className="hover:bg-[#241F1B]">
+                        <td className="py-2.5 pr-4 font-semibold text-[#F3EFEA]">
                           {row.opening}
                         </td>
-                        <td className="py-2.5 px-3 font-mono">{row.color}</td>
-                        <td className="py-2.5 px-3 font-mono">{row.winLossDraw}</td>
-                        <td className="py-2.5 px-3 font-mono">{row.winRatePct}%</td>
+                        <td className="py-2.5 px-3 font-mono text-[#D8CFC6]">{row.color}</td>
+                        <td className="py-2.5 px-3 font-mono text-[#D8CFC6]">{row.winLossDraw}</td>
+                        <td className="py-2.5 px-3 font-mono text-[#D8CFC6]">{row.winRatePct}%</td>
                         <td className="py-2.5 pl-3 font-mono">
                           <span
                             className={`px-2 py-0.5 rounded font-semibold ${
                               row.avgCentipawnLossFirst10Moves >= 60
-                                ? 'bg-[#FBEAE8] text-[#8A2C22]'
+                                ? 'bg-[#331816] text-[#F27D74]'
                                 : row.avgCentipawnLossFirst10Moves >= 35
-                                ? 'bg-[#FFF3E0] text-[#E65100]'
-                                : 'bg-[#EBF3EB] text-[#1B5E20]'
+                                ? 'bg-[#332414] text-[#E6A15C]'
+                                : 'bg-[#16241B] text-[#6BB584]'
                             }`}
                           >
                             {row.avgCentipawnLossFirst10Moves} cp
@@ -2351,38 +2542,38 @@ EXACT JSON SCHEMA:
                 <button
                   key={idx}
                   onClick={() => handleInspectInsightCard(card)}
-                  className="text-left bg-[#FAF8F4] hover:bg-[#EFECE4] border border-[#D8D1C3] hover:border-[#2C3E2D] rounded-2xl p-5 shadow-xs transition flex flex-col justify-between gap-4 cursor-pointer group"
+                  className="text-left bg-[#1D1916] hover:bg-[#25201B] border border-[#302923] hover:border-[#4E8B63] rounded-2xl p-5 shadow-lg transition flex flex-col justify-between gap-4 cursor-pointer group"
                 >
                   <div>
                     <div className="flex items-center justify-between gap-2 mb-2">
-                      <span className="text-[10px] font-mono uppercase tracking-wider px-2 py-0.5 rounded bg-[#EFECE4] group-hover:bg-[#FAF8F4] text-[#2C3E2D] font-semibold">
+                      <span className="text-[10px] font-mono uppercase tracking-wider px-2 py-0.5 rounded bg-[#28221D] text-[#6BB584] font-semibold">
                         {card.category || 'Blunder'} · {card.opening}
                       </span>
-                      <span className="text-xs font-mono font-bold text-[#8A2C22] bg-[#FBEAE8] px-2 py-0.5 rounded">
+                      <span className="text-xs font-mono font-bold text-[#F27D74] bg-[#331816] px-2 py-0.5 rounded">
                         {card.evalSwing}
                       </span>
                     </div>
 
-                    <h4 className="font-serif text-lg font-bold text-[#1F1E1B] mb-2">
+                    <h4 className="font-serif text-lg font-bold text-[#F3EFEA] mb-2">
                       {card.title}
                     </h4>
 
-                    <p className="text-[13px] text-[#2C2A25] leading-6">
+                    <p className="text-[13px] text-[#D8CFC6] leading-6">
                       {card.explanation}
                     </p>
                   </div>
 
-                  <div className="pt-3 border-t border-[#E5DFD2] flex items-center justify-between text-xs">
+                  <div className="pt-3 border-t border-[#2E2722] flex items-center justify-between text-xs">
                     <div className="font-mono flex items-center gap-3">
-                      <span className="text-[#8A2C22] font-semibold">
+                      <span className="text-[#F27D74] font-semibold">
                         Played: {card.badMove}
                       </span>
-                      <span className="text-[#1B5E20] font-semibold">
+                      <span className="text-[#6BB584] font-semibold">
                         Best: {card.bestMove}
                       </span>
                     </div>
 
-                    <span className="inline-flex items-center gap-1 font-semibold text-[#2C3E2D] group-hover:translate-x-0.5 transition">
+                    <span className="inline-flex items-center gap-1 font-semibold text-[#E6A15C] group-hover:translate-x-0.5 transition">
                       <span>Inspect on Board</span>
                       <ArrowUpRight className="w-3.5 h-3.5" />
                     </span>
@@ -2392,8 +2583,8 @@ EXACT JSON SCHEMA:
             </div>
           ) : (
             !loadingLongTerm && (
-              <div className="bg-[#FAF8F4] border border-[#D8D1C3] rounded-2xl p-10 text-center text-xs text-[#5C584F]">
-                Click <strong>"Run Stockfish + AI Audit"</strong> above to evaluate your last 15 games with Stockfish and generate clickable blunder cards with Red &amp; Green board arrows.
+              <div className="bg-[#1D1916] border border-[#302923] rounded-2xl p-8 text-center text-xs text-[#9E9388]">
+                Tap <strong>"Run Stockfish + AI Audit"</strong> above to evaluate your last 15 games with Stockfish and generate clickable blunder cards with Red &amp; Green board arrows.
               </div>
             )
           )}
@@ -2404,25 +2595,25 @@ EXACT JSON SCHEMA:
       {/* MODAL 1: ATTACH CHESS.COM USERNAME & BULK PGN                        */}
       {/* ==================================================================== */}
       {showImportModal && (
-        <div className="fixed inset-0 bg-black/50 flex items-center justify-center p-4 z-50">
-          <div className="bg-[#FAF8F4] border border-[#D8D1C3] rounded-2xl max-w-lg w-full p-6 shadow-xl">
+        <div className="fixed inset-0 bg-black/75 flex items-center justify-center p-4 z-50">
+          <div className="bg-[#1D1916] border border-[#383029] rounded-2xl max-w-lg w-full p-5 sm:p-6 shadow-2xl">
             <div className="flex items-center justify-between mb-4">
-              <h3 className="font-serif text-lg font-bold text-[#1F1E1B]">
+              <h3 className="font-serif text-lg font-bold text-[#F3EFEA]">
                 Chess.com Cloud Sync &amp; PGNs
               </h3>
               <button
                 onClick={() => setShowImportModal(false)}
-                className="text-[#6B675E] hover:text-[#1F1E1B]"
+                className="text-[#9E9388] hover:text-[#F3EFEA]"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            <div className="mb-5 pb-5 border-b border-[#E5DFD2]">
-              <label className="block text-xs font-bold text-[#1F1E1B] mb-1">
+            <div className="mb-5 pb-5 border-b border-[#2E2722]">
+              <label className="block text-xs font-bold text-[#F3EFEA] mb-1">
                 Attached Chess.com Username (Downloads Full History to Cloud)
               </label>
-              <p className="text-[11px] text-[#6B675E] mb-2.5">
+              <p className="text-[11px] text-[#9E9388] mb-2.5">
                 Once attached, all your past games are saved on your Firebase server and newer games are fetched automatically whenever you open the app.
               </p>
               <div className="flex gap-2">
@@ -2431,12 +2622,12 @@ EXACT JSON SCHEMA:
                   value={usernameInput}
                   onChange={(e) => setUsernameInput(e.target.value)}
                   placeholder="Enter Chess.com username"
-                  className="flex-1 bg-[#F5F2EB] border border-[#D8D1C3] rounded-xl px-3 py-2 text-xs text-[#1F1E1B]"
+                  className="flex-1 bg-[#141210] border border-[#383029] rounded-xl px-3 py-2 text-xs text-[#F3EFEA]"
                 />
                 <button
                   onClick={() => syncAllChessComGames(usernameInput, false)}
                   disabled={syncingGames}
-                  className="bg-[#2C3E2D] hover:bg-[#223123] disabled:opacity-50 text-[#FAF8F4] px-4 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                  className="bg-[#4E8B63] hover:bg-[#3F7552] disabled:opacity-50 text-[#F3EFEA] px-4 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
                 >
                   {syncingGames ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -2447,12 +2638,12 @@ EXACT JSON SCHEMA:
                 </button>
               </div>
               {syncProgress && (
-                <p className="mt-2 text-[11px] font-mono text-[#2C3E2D]">{syncProgress}</p>
+                <p className="mt-2 text-[11px] font-mono text-[#6BB584]">{syncProgress}</p>
               )}
             </div>
 
             <div>
-              <label className="block text-xs font-bold text-[#1F1E1B] mb-1.5">
+              <label className="block text-xs font-bold text-[#F3EFEA] mb-1.5">
                 Or Paste Extra PGNs Manually
               </label>
               <textarea
@@ -2460,7 +2651,7 @@ EXACT JSON SCHEMA:
                 value={bulkPgnInput}
                 onChange={(e) => setBulkPgnInput(e.target.value)}
                 placeholder={'[Event "Live Chess"]\n[White "Player1"]\n[Black "Player2"]\n\n1. e4 e5 2. Nf3 Nc6...'}
-                className="w-full bg-[#F5F2EB] border border-[#D8D1C3] rounded-xl p-3 font-mono text-xs text-[#1F1E1B]"
+                className="w-full bg-[#141210] border border-[#383029] rounded-xl p-3 font-mono text-xs text-[#F3EFEA]"
               />
               <div className="flex justify-between items-center mt-3">
                 {games.length > 0 ? (
@@ -2471,7 +2662,7 @@ EXACT JSON SCHEMA:
                       localStorage.removeItem('ch_games_library');
                       notify('Local game cache cleared.');
                     }}
-                    className="text-[11px] text-[#8A2C22] hover:underline flex items-center gap-1 cursor-pointer"
+                    className="text-[11px] text-[#F27D74] hover:underline flex items-center gap-1 cursor-pointer"
                   >
                     <Trash2 className="w-3 h-3" />
                     <span>Reset local cache</span>
@@ -2481,7 +2672,7 @@ EXACT JSON SCHEMA:
                 )}
                 <button
                   onClick={handleBulkPgnImport}
-                  className="bg-[#2C3E2D] hover:bg-[#223123] text-[#FAF8F4] px-4 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                  className="bg-[#4E8B63] hover:bg-[#3F7552] text-[#F3EFEA] px-4 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
                 >
                   <Upload className="w-3.5 h-3.5" />
                   <span>Add PGNs</span>
@@ -2496,15 +2687,15 @@ EXACT JSON SCHEMA:
       {/* MODAL 2: CLOUDFLARE WORKER & GEMINI SETTINGS                         */}
       {/* ==================================================================== */}
       {showSettingsModal && (
-        <div className="fixed inset-0 bg-black/50 flex items-center justify-center p-4 z-50">
-          <div className="bg-[#FAF8F4] border border-[#D8D1C3] rounded-2xl max-w-lg w-full p-6 shadow-xl">
+        <div className="fixed inset-0 bg-black/75 flex items-center justify-center p-4 z-50">
+          <div className="bg-[#1D1916] border border-[#383029] rounded-2xl max-w-lg w-full p-5 sm:p-6 shadow-2xl">
             <div className="flex items-center justify-between mb-3">
-              <h3 className="font-serif text-lg font-bold text-[#1F1E1B]">
+              <h3 className="font-serif text-lg font-bold text-[#F3EFEA]">
                 Worker &amp; Gemini Connection
               </h3>
               <button
                 onClick={() => setShowSettingsModal(false)}
-                className="text-[#6B675E] hover:text-[#1F1E1B]"
+                className="text-[#9E9388] hover:text-[#F3EFEA]"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -2512,19 +2703,19 @@ EXACT JSON SCHEMA:
 
             <div className="space-y-4">
               <div>
-                <label className="block text-xs font-bold text-[#1F1E1B] mb-1">
+                <label className="block text-xs font-bold text-[#F3EFEA] mb-1">
                   Authenticated Cloudflare Worker URL
                 </label>
                 <input
                   type="text"
                   value={workerEndpoint}
                   onChange={(e) => setWorkerEndpoint(e.target.value)}
-                  className="w-full bg-[#F5F2EB] border border-[#D8D1C3] rounded-lg px-3 py-2 font-mono text-xs text-[#1F1E1B]"
+                  className="w-full bg-[#141210] border border-[#383029] rounded-lg px-3 py-2 font-mono text-xs text-[#F3EFEA]"
                 />
               </div>
 
               <div>
-                <label className="block text-xs font-bold text-[#1F1E1B] mb-1">
+                <label className="block text-xs font-bold text-[#F3EFEA] mb-1">
                   Optional Direct Gemini API Key (Fallback)
                 </label>
                 <input
@@ -2532,7 +2723,7 @@ EXACT JSON SCHEMA:
                   value={directGeminiKey}
                   onChange={(e) => setDirectGeminiKey(e.target.value)}
                   placeholder="AIzaSy..."
-                  className="w-full bg-[#F5F2EB] border border-[#D8D1C3] rounded-lg px-3 py-2 font-mono text-xs text-[#1F1E1B]"
+                  className="w-full bg-[#141210] border border-[#383029] rounded-lg px-3 py-2 font-mono text-xs text-[#F3EFEA]"
                 />
               </div>
             </div>
@@ -2543,7 +2734,7 @@ EXACT JSON SCHEMA:
                   setShowSettingsModal(false);
                   notify('Settings saved.');
                 }}
-                className="px-4 py-2 rounded-lg text-xs font-semibold bg-[#2C3E2D] hover:bg-[#223123] text-white cursor-pointer"
+                className="px-4 py-2 rounded-lg text-xs font-semibold bg-[#4E8B63] hover:bg-[#3F7552] text-[#F3EFEA] cursor-pointer"
               >
                 Done
               </button>
