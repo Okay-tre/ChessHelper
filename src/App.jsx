@@ -1205,7 +1205,10 @@ export default function App() {
 
     let generatedReport = {
       headline: `${activeGame.opening} · ${activeGame.result}`,
-      narrativeSummary: `Stockfish evaluated all ${total - 1} half-moves (${userAccuracy}% accuracy for ${userColor === 'w' ? 'White' : 'Black'}). Found ${greatMoves} strong moves, ${inaccuracies} inaccuracies, ${mistakes} mistakes, and ${blunders} blunders.`,
+      narrativeParagraphs: [
+        `Stockfish evaluated all ${total - 1} half-moves, recording ${userAccuracy}% overall accuracy for ${userColor === 'w' ? 'White' : 'Black'} in the ${activeGame.opening}. Across the match you found ${greatMoves} strong moves while conceding ${inaccuracies} inaccuracies, ${mistakes} mistakes, and ${blunders} blunders.`,
+        `Use the highlight cards below or tap directly on the evaluation curve under the board to step through the defining moments where the advantage shifted.`,
+      ],
       turningPoints: rankedMoments.map((m) => ({
         ply: m.ply,
         moveLabel: `${m.moveNumber}${m.side === 'White' ? '.' : '...'} ${m.san}`,
@@ -1239,7 +1242,11 @@ ${JSON.stringify(rankedMoments, null, 2)}
 Return ONLY a valid JSON object with:
 {
   "headline": "Short 5-7 word title capturing the story of the game",
-  "narrativeSummary": "3-4 direct sentences telling the full story of the game from opening through middlegame/endgame—what went well, where the turning point happened, and what decided the result.",
+  "narrativeParagraphs": [
+    "Paragraph 1 (3-4 sentences): Opening phase and early middlegame—how both sides developed, who claimed initiative, and whether any early leaks appeared.",
+    "Paragraph 2 (3-4 sentences): The critical middlegame turning point(s)—what tactical or positional shift swung the evaluation and decided control of the board.",
+    "Paragraph 3 (2-3 sentences): Endgame conversion or closing phase, plus one concrete takeaway the player should apply in their next game."
+  ],
   "turningPoints": [
     {
       "ply": 14,
@@ -1266,8 +1273,16 @@ Return ONLY a valid JSON object with:
       const lIdx = stripped.lastIndexOf('}');
       if (fIdx !== -1 && lIdx > fIdx) {
         const parsed = JSON.parse(stripped.slice(fIdx, lIdx + 1).replace(/,\s*([\]}])/g, '$1'));
-        if (parsed && parsed.narrativeSummary && Array.isArray(parsed.turningPoints)) {
-          generatedReport = parsed;
+        if (parsed && Array.isArray(parsed.turningPoints)) {
+          const paragraphs = Array.isArray(parsed.narrativeParagraphs) && parsed.narrativeParagraphs.length > 0
+            ? parsed.narrativeParagraphs
+            : parsed.narrativeSummary
+            ? [parsed.narrativeSummary]
+            : generatedReport.narrativeParagraphs;
+          generatedReport = {
+            ...parsed,
+            narrativeParagraphs: paragraphs,
+          };
         }
       }
     } catch (err) {
@@ -2542,13 +2557,27 @@ EXACT JSON SCHEMA:
 
               {activeGame?.gameReviewReport ? (
                 <div className="space-y-3">
-                  <div className="bg-[#141210] border border-[#2C2520] rounded-xl p-3">
-                    <div className="font-serif font-bold text-sm text-[#F3EFEA] mb-1">
-                      {activeGame.gameReviewReport.headline}
+                  <div className="bg-[#141210] border border-[#2C2520] rounded-xl p-3.5 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="font-serif font-bold text-sm text-[#F3EFEA]">
+                        {activeGame.gameReviewReport.headline}
+                      </div>
+                      <span className="text-[10px] font-mono uppercase tracking-wider px-2 py-0.5 rounded bg-[#16241B] text-[#6BB584] shrink-0">
+                        Game Summary
+                      </span>
                     </div>
-                    <p className="text-xs text-[#D8CFC6] leading-6">
-                      {activeGame.gameReviewReport.narrativeSummary}
-                    </p>
+                    <div className="space-y-2.5">
+                      {(
+                        activeGame.gameReviewReport.narrativeParagraphs ||
+                        (activeGame.gameReviewReport.narrativeSummary
+                          ? [activeGame.gameReviewReport.narrativeSummary]
+                          : [])
+                      ).map((para, pIdx) => (
+                        <p key={pIdx} className="text-xs text-[#D8CFC6] leading-6">
+                          {para}
+                        </p>
+                      ))}
+                    </div>
                   </div>
 
                   {/* Highlight-by-Highlight Turning Point Cards */}
