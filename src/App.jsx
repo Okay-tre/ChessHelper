@@ -1,4 +1,3 @@
-```react
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { initializeApp } from 'firebase/app';
 import {
@@ -222,7 +221,7 @@ function detectOpeningName(headers, tokens) {
   if (seq.startsWith('d4 Nf6 c4 g6')) return "King's Indian Defense";
   if (seq.startsWith('d4')) return 'Queen Pawn Opening';
   if (seq.startsWith('c4')) return 'English Opening';
-  return headers.ECO ? `ECO ${headers.ECO}` : 'Unclassified Opening';
+  return headers.ECO ? 'ECO ' + headers.ECO : 'Unclassified Opening';
 }
 
 function canPieceReach(board, fromR, fromC, toR, toC, piece, isCapture) {
@@ -3118,7 +3117,3 @@ EXACT JSON SCHEMA:
     </div>
   );
 }
-```
-
-I have updated `src/App.jsx` with the full Chess.com-style **Full Game Review**—including an interactive **Evaluation Curve Graph**, **Accuracy %**, move badges (`!!`, `!`, `?!`, `?`, `??`), and a **Highlight-by-Highlight AI Coach Narrative** that steps through the defining moments of your match with Red & Green arrows on the board.
-```
