@@ -1,3 +1,4 @@
+```react
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { initializeApp } from 'firebase/app';
 import {
@@ -40,6 +41,8 @@ import {
   AlertTriangle,
   ListFilter,
   Smartphone,
+  Play,
+  Award,
 } from 'lucide-react';
 
 // ============================================================================
@@ -95,7 +98,6 @@ const auth = getAuth(app);
 const db = getFirestore(app);
 const googleProvider = new GoogleAuthProvider();
 
-// Your live Cloudflare Worker endpoint (holds your hidden GEMINI_API_KEY)
 const DEFAULT_WORKER_URL = 'https://chesshelper-coach.patteri6907.workers.dev';
 
 // ============================================================================
@@ -401,6 +403,24 @@ function findSuggestedBestMoveHeuristic(board, isWhiteTurn) {
   return bestMove;
 }
 
+function uciToReadableMove(board, uci) {
+  if (!uci || uci.length < 4) return null;
+  const from = uci.slice(0, 2);
+  const to = uci.slice(2, 4);
+  const coords = sqToCoords(from);
+  const dest = sqToCoords(to);
+  if (!coords || !dest) return { from, to, san: `${from}->${to}` };
+  const piece = board[coords.r]?.[coords.c] || '';
+  const target = board[dest.r]?.[dest.c] || '';
+  const pChar = piece.toLowerCase() === 'p' ? '' : piece.toUpperCase();
+  const cap = target ? 'x' : '';
+  return {
+    from,
+    to,
+    san: `${pChar}${cap}${to} (${from}→${to})`,
+  };
+}
+
 function makeSafeDocId(rawKey) {
   return btoa(unescape(encodeURIComponent(rawKey)))
     .replace(/[^a-zA-Z0-9]/g, '')
@@ -493,6 +513,10 @@ function parseSinglePgn(rawPgn, index = 0, extraMeta = {}) {
     engineUsed: null,
     blunders: 0,
     mistakes: 0,
+    inaccuracies: 0,
+    greatMoves: 0,
+    userAccuracy: null,
+    gameReviewReport: null,
   };
 }
 
@@ -641,6 +665,8 @@ export default function App() {
 
   // Stockfish Analysis Progress
   const [analyzingProgress, setAnalyzingProgress] = useState(null);
+  const [generatingNarrative, setGeneratingNarrative] = useState(false);
+  const [activeHighlightIdx, setActiveHighlightIdx] = useState(-1);
 
   // Navigation & Modals
   const [activeTab, setActiveTab] = useState('review');
@@ -667,6 +693,7 @@ export default function App() {
   const [insightError, setInsightError] = useState('');
   const [batchScanStatus, setBatchScanStatus] = useState('');
   const [loadingLongTerm, setLoadingLongTerm] = useState(false);
+  const [auditSampleSize, setAuditSampleSize] = useState(20);
   const [toast, setToast] = useState('');
   const bootHydrationDone = useRef(false);
 
@@ -675,7 +702,6 @@ export default function App() {
     setTimeout(() => setToast(''), 4000);
   };
 
-  // Capture Android Chrome PWA install prompt
   useEffect(() => {
     const handleBeforeInstall = (e) => {
       e.preventDefault();
@@ -842,6 +868,7 @@ export default function App() {
         activeGame.black.toLowerCase() === savedChessComUser.toLowerCase();
       setFlipped(isBlack);
     }
+    setActiveHighlightIdx(-1);
   }, [activeGame?.id, savedChessComUser]);
 
   const currentFrame = useMemo(() => {
@@ -850,7 +877,6 @@ export default function App() {
     return activeGame.frames[safePly];
   }, [activeGame, currentPly]);
 
-  // Active board matrix (either from current move frame, or overridden by clicked Insight Card FEN)
   const displayedBoard = useMemo(() => {
     if (inspectedCard?.fen) {
       return fenToBoard(inspectedCard.fen);
@@ -888,116 +914,107 @@ export default function App() {
   };
 
   // ==========================================================================
-  // FULL CHESS.COM ARCHIVE DOWNLOAD + FIRESTORE PERSISTENCE
+  // CHESS.COM COMPLETE ARCHIVE SYNC
   // ==========================================================================
   const syncAllChessComGames = async (
-    targetUsername,
-    isSilentBackground = false,
+    rawUsername,
+    silent = false,
     overrideUser = null,
-    overrideExistingGames = null
+    existingGamesList = null
   ) => {
-    const cleanUser = (targetUsername || usernameInput).trim().toLowerCase();
-    const activeAuthUser = overrideUser || user;
-    const baseLibrary = overrideExistingGames || games;
-
+    const cleanUser = (rawUsername || '').trim().toLowerCase();
     if (!cleanUser) {
-      notify('Enter your Chess.com username first.');
+      if (!silent) notify('Enter your Chess.com username first.');
       return;
     }
 
+    const currentUser = overrideUser || user;
+    const currentList = existingGamesList || games;
+
     setSyncingGames(true);
-    setSyncProgress('Fetching Chess.com monthly archives…');
+    setSyncProgress('Fetching archives…');
 
     try {
       const archivesRes = await fetch(
         `https://api.chess.com/pub/player/${cleanUser}/games/archives`
       );
-      if (!archivesRes.ok) throw new Error(`Chess.com user "${cleanUser}" not found.`);
-
-      const archivesData = await archivesRes.json();
-      const archiveUrls = (archivesData.archives || []).slice().reverse();
-      if (archiveUrls.length === 0) throw new Error('No games found on Chess.com.');
-
-      setSavedChessComUser(cleanUser);
-      setUsernameInput(cleanUser);
-      localStorage.setItem('ch_chesscom_user', cleanUser);
-
-      if (activeAuthUser) {
-        setDoc(
-          doc(db, 'users', activeAuthUser.uid),
-          { chessComUsername: cleanUser, updatedAt: new Date().toISOString() },
-          { merge: true }
-        ).catch(() => {});
+      if (!archivesRes.ok) {
+        throw new Error(`Chess.com user "${cleanUser}" not found.`);
+      }
+      const { archives } = await archivesRes.json();
+      if (!archives || archives.length === 0) {
+        throw new Error('No games found on this Chess.com account.');
       }
 
-      const existingKeys = new Set(baseLibrary.map((g) => g.uniqueKey));
+      const existingKeys = new Set(currentList.map((g) => g.uniqueKey));
       const newlyFetched = [];
-      let hitAlreadySyncedMonth = false;
 
-      for (let i = 0; i < archiveUrls.length; i++) {
-        const url = archiveUrls[i];
-        const monthLabel = url.split('/').slice(-2).join('/');
-        setSyncProgress(`Archive ${monthLabel} (${i + 1}/${archiveUrls.length})…`);
+      const reversedArchives = [...archives].reverse();
+      for (let i = 0; i < reversedArchives.length; i++) {
+        const archiveUrl = reversedArchives[i];
+        const parts = archiveUrl.split('/');
+        const ym = `${parts[parts.length - 2]}-${parts[parts.length - 1]}`;
+        setSyncProgress(`Checking ${ym} (${i + 1}/${reversedArchives.length})…`);
 
-        const monthRes = await fetch(url);
+        const monthRes = await fetch(archiveUrl);
         if (!monthRes.ok) continue;
-        const monthData = await monthRes.json();
-        const monthGames = (monthData.games || []).slice().reverse();
+        const { games: monthGames } = await monthRes.json();
+        if (!monthGames) continue;
 
-        let newInThisMonth = 0;
-        for (const g of monthGames) {
-          if (!g.pgn) continue;
-          if (existingKeys.has(g.url)) {
-            if (isSilentBackground && existingKeys.size > 0) {
-              hitAlreadySyncedMonth = true;
-            }
+        let sawExistingInMonth = false;
+        for (const item of [...monthGames].reverse()) {
+          if (!item.pgn) continue;
+          const key = item.url || `${item.end_time}-${item.white?.username}`;
+          if (existingKeys.has(key)) {
+            sawExistingInMonth = true;
             continue;
           }
-          existingKeys.add(g.url);
+          existingKeys.add(key);
           newlyFetched.push(
-            parseSinglePgn(g.pgn, newlyFetched.length, {
-              url: g.url,
-              end_time: g.end_time,
-              time_class: g.time_class,
+            parseSinglePgn(item.pgn, newlyFetched.length, {
+              url: key,
+              end_time: item.end_time || 0,
+              time_class: item.time_class || '',
             })
           );
-          newInThisMonth++;
         }
 
-        if (hitAlreadySyncedMonth && newInThisMonth === 0) {
+        if (silent && sawExistingInMonth && i >= 1) {
           break;
         }
       }
 
+      setSavedChessComUser(cleanUser);
+      localStorage.setItem('ch_chesscom_user', cleanUser);
+
+      if (currentUser) {
+        await setDoc(
+          doc(db, 'users', currentUser.uid),
+          { chessComUsername: cleanUser, updatedAt: Date.now() },
+          { merge: true }
+        );
+      }
+
       if (newlyFetched.length > 0) {
-        const combined = [...newlyFetched, ...baseLibrary].sort(
+        const combined = [...newlyFetched, ...currentList].sort(
           (a, b) => (b.endTime || 0) - (a.endTime || 0)
         );
         setGames(combined);
-        if (!selectedGameId && combined.length > 0) {
+        if (!selectedGameId && combined[0]) {
           setSelectedGameId(combined[0].id);
         }
-
-        if (activeAuthUser) {
-          setSyncProgress(`Saving ${newlyFetched.length} games to Firebase…`);
-          await saveGamesToFirestore(activeAuthUser, newlyFetched);
+        if (currentUser) {
+          setSyncProgress(`Saving ${newlyFetched.length} games to cloud…`);
+          await saveGamesToFirestore(currentUser, newlyFetched);
         }
-
-        notify(`Synced ${newlyFetched.length} new game(s) (${combined.length} total)!`);
-      } else {
-        if (activeAuthUser && baseLibrary.length > 0 && !isSilentBackground) {
-          await saveGamesToFirestore(activeAuthUser, baseLibrary);
-        }
-        if (!isSilentBackground) {
-          notify(`All ${baseLibrary.length} games are up to date.`);
-        }
+        notify(`Synced ${newlyFetched.length} new games (${combined.length} total).`);
+      } else if (!silent) {
+        notify(`Library up to date (${currentList.length} games).`);
       }
 
       setShowImportModal(false);
     } catch (err) {
-      if (!isSilentBackground) {
-        notify(err.message || 'Failed to sync Chess.com games.');
-      }
+      if (!silent) notify(err.message || 'Could not sync Chess.com games.');
     } finally {
       setSyncingGames(false);
       setSyncProgress('');
@@ -1005,97 +1022,346 @@ export default function App() {
   };
 
   // ==========================================================================
-  // SINGLE-GAME STOCKFISH ENGINE SCAN
+  // GEMINI AI CALLER (Routes through authenticated Cloudflare Worker)
+  // ==========================================================================
+  const callCoachAI = async (promptText, expectJson = false) => {
+    const cleanWorker = workerEndpoint.trim();
+    if (cleanWorker) {
+      const idToken = await auth.currentUser.getIdToken();
+      const res = await fetch(cleanWorker, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({ prompt: promptText, expectJson }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `Worker error (${res.status})`);
+      return data.reply;
+    }
+
+    const cleanKey = directGeminiKey.trim();
+    if (cleanKey) {
+      const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${cleanKey}`;
+      const res = await fetch(apiUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: promptText }] }],
+          generationConfig: expectJson ? { responseMimeType: 'application/json' } : undefined,
+          systemInstruction: {
+            parts: [
+              {
+                text: 'You are a direct, analytical chess coach. Zero cheerleading, zero horoscope flattery, zero patronizing metaphors. Explain tactical and positional ideas clearly in plain language grounded in Stockfish numbers.',
+              },
+            ],
+          },
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error?.message || 'Gemini API error');
+      return data?.candidates?.[0]?.content?.parts?.[0]?.text || 'No response from Gemini.';
+    }
+
+    throw new Error('No Cloudflare Worker URL or Gemini API key configured.');
+  };
+
+  // ==========================================================================
+  // FULL CHESS.COM-STYLE GAME REVIEW: STOCKFISH CURVE + AI NARRATIVE WALKTHROUGH
   // ==========================================================================
   const analyzeActiveGameWithStockfish = async () => {
-    if (!activeGame || analyzingProgress) return;
-    const totalFrames = activeGame.frames.length;
-    setAnalyzingProgress({ current: 0, total: totalFrames - 1 });
+    if (!activeGame) return;
+    const total = activeGame.frames.length;
+    setAnalyzingProgress({ current: 0, total, engine: 'Starting Stockfish…' });
     setInspectedCard(null);
+    setActiveHighlightIdx(-1);
 
     const sfWorker = await createStockfishWorker();
-    const updatedFrames = [...activeGame.frames];
-    let blunders = 0;
-    let mistakes = 0;
+    const engineLabel = sfWorker ? 'Stockfish 10 WASM' : 'Material Heuristic';
+    const updatedFrames = activeGame.frames.map((f) => ({ ...f }));
+
+    const playerLower = (savedChessComUser || '').toLowerCase();
+    const userIsBlack = playerLower && activeGame.black.toLowerCase() === playerLower;
+    const userColor = userIsBlack ? 'b' : 'w';
 
     try {
-      for (let idx = 0; idx < totalFrames; idx++) {
-        const frame = updatedFrames[idx];
-        const isWhiteToMove = idx % 2 === 0;
+      for (let i = 0; i < total; i++) {
+        setAnalyzingProgress({ current: i + 1, total, engine: engineLabel });
+        const frame = updatedFrames[i];
+        const isWhiteToMove = i % 2 === 0;
 
         if (sfWorker) {
-          const res = await evaluatePositionWithStockfish(sfWorker, frame.fen, isWhiteToMove, 10);
+          const res = await evaluatePositionWithStockfish(sfWorker, frame.fen, isWhiteToMove, 9);
           frame.eval = res.evalWhite;
           frame.mate = res.mate;
-          if (res.bestMoveUci && res.bestMoveUci.length >= 4) {
-            frame.engineBestUci = res.bestMoveUci;
-          }
-        }
-        if (idx > 0) {
-          setAnalyzingProgress({ current: idx, total: totalFrames - 1 });
+          frame.bestMove = res.bestMoveUci
+            ? uciToReadableMove(frame.board, res.bestMoveUci)
+            : null;
+        } else {
+          frame.eval = evaluateBoardHeuristic(frame.board);
+          frame.bestMove = findSuggestedBestMoveHeuristic(frame.board, isWhiteToMove);
         }
       }
-
-      for (let idx = 1; idx < totalFrames; idx++) {
-        const prevFrame = updatedFrames[idx - 1];
-        const currFrame = updatedFrames[idx];
-        const isWhiteMove = currFrame.turn === 'w';
-
-        const evalDelta = isWhiteMove
-          ? currFrame.eval - prevFrame.eval
-          : prevFrame.eval - currFrame.eval;
-
-        let tag = 'good';
-        if (evalDelta <= -2.2) {
-          tag = 'blunder';
-          blunders++;
-        } else if (evalDelta <= -1.0) {
-          tag = 'mistake';
-          mistakes++;
-        } else if (evalDelta >= 0.7) {
-          tag = 'great';
-        }
-
-        let bestMove = null;
-        if (tag === 'blunder' || tag === 'mistake') {
-          if (prevFrame.engineBestUci) {
-            const from = prevFrame.engineBestUci.slice(0, 2);
-            const to = prevFrame.engineBestUci.slice(2, 4);
-            bestMove = { from, to, san: `${from}→${to}` };
-          } else {
-            bestMove = findSuggestedBestMoveHeuristic(prevFrame.board, isWhiteMove);
-          }
-        }
-
-        updatedFrames[idx] = { ...currFrame, tag, bestMove };
-      }
-
-      setGames((prev) =>
-        prev.map((g) =>
-          g.id === activeGame.id
-            ? {
-                ...g,
-                frames: updatedFrames,
-                analyzed: true,
-                engineUsed: sfWorker ? 'Stockfish 10 WASM' : 'Tactical Heuristic',
-                blunders,
-                mistakes,
-              }
-            : g
-        )
-      );
-
-      notify(
-        `${sfWorker ? 'Stockfish' : 'Engine'} scan finished: ${blunders} blunder(s), ${mistakes} mistake(s).`
-      );
     } finally {
       if (sfWorker) sfWorker.terminate();
-      setAnalyzingProgress(null);
+    }
+
+    let blunders = 0;
+    let mistakes = 0;
+    let inaccuracies = 0;
+    let greatMoves = 0;
+    let userAccuracySum = 0;
+    let userMoveCount = 0;
+    const keyMoments = [];
+
+    for (let i = 1; i < updatedFrames.length; i++) {
+      const prev = updatedFrames[i - 1];
+      const curr = updatedFrames[i];
+      const isWhiteMove = curr.turn === 'w';
+      const playerBefore = isWhiteMove ? prev.eval : -prev.eval;
+      const playerAfter = isWhiteMove ? curr.eval : -curr.eval;
+      const evalDrop = Math.round((playerBefore - playerAfter) * 100) / 100;
+      const fullMoveNum = Math.ceil(i / 2);
+
+      // Attach the engine's best alternative from the position right before this move
+      curr.alternativeBest = prev.bestMove || null;
+      curr.evalBeforeMove = prev.eval;
+      curr.evalAfterMove = curr.eval;
+
+      let classification = 'good';
+      if (evalDrop >= 2.0) {
+        curr.tag = 'blunder';
+        classification = 'Blunder';
+        blunders++;
+      } else if (evalDrop >= 1.0) {
+        curr.tag = 'mistake';
+        classification = 'Mistake';
+        mistakes++;
+      } else if (evalDrop >= 0.55) {
+        curr.tag = 'inaccuracy';
+        classification = 'Inaccuracy';
+        inaccuracies++;
+      } else if (
+        evalDrop <= 0.1 &&
+        prev.bestMove &&
+        `${curr.from}${curr.to}` === `${prev.bestMove.from}${prev.bestMove.to}` &&
+        Math.abs(playerAfter - playerBefore) >= 0.4
+      ) {
+        curr.tag = 'brilliant';
+        classification = 'Brilliant / Engine Top Choice';
+        greatMoves++;
+      } else if (evalDrop <= 0.15 && playerAfter > playerBefore + 0.6) {
+        curr.tag = 'great';
+        classification = 'Great Move';
+        greatMoves++;
+      } else {
+        curr.tag = null;
+        classification = 'Good Move';
+      }
+
+      if (curr.turn === userColor) {
+        userMoveCount++;
+        const cpLoss = Math.max(0, evalDrop * 100);
+        const moveAcc = Math.max(0, Math.min(100, 103.1668 * Math.exp(-0.04354 * cpLoss) - 3.1669));
+        userAccuracySum += moveAcc;
+      }
+
+      if (['Blunder', 'Mistake', 'Inaccuracy', 'Brilliant / Engine Top Choice', 'Great Move'].includes(classification)) {
+        keyMoments.push({
+          ply: i,
+          moveNumber: fullMoveNum,
+          side: isWhiteMove ? 'White' : 'Black',
+          isUserMove: curr.turn === userColor,
+          san: curr.san,
+          from: curr.from,
+          to: curr.to,
+          classification,
+          evalBefore: `${prev.eval >= 0 ? '+' : ''}${prev.eval.toFixed(1)}`,
+          evalAfter: `${curr.eval >= 0 ? '+' : ''}${curr.eval.toFixed(1)}`,
+          evalDrop,
+          bestAlternativeSan: prev.bestMove?.san || 'N/A',
+          bestAlternativeFrom: prev.bestMove?.from || '',
+          bestAlternativeTo: prev.bestMove?.to || '',
+          fenBefore: prev.fen,
+        });
+      }
+    }
+
+    const userAccuracy =
+      userMoveCount > 0 ? Math.round(userAccuracySum / userMoveCount) : 85;
+
+    setAnalyzingProgress(null);
+    setGeneratingNarrative(true);
+
+    // Pick top 6 most impactful moments across the match (prioritizing user's moves + major swings)
+    const rankedMoments = [...keyMoments]
+      .sort((a, b) => {
+        const userBoostA = a.isUserMove ? 0.6 : 0;
+        const userBoostB = b.isUserMove ? 0.6 : 0;
+        return Math.abs(b.evalDrop) + userBoostB - (Math.abs(a.evalDrop) + userBoostA);
+      })
+      .slice(0, 6)
+      .sort((a, b) => a.ply - b.ply);
+
+    let generatedReport = {
+      headline: `${activeGame.opening} · ${activeGame.result}`,
+      narrativeSummary: `Stockfish evaluated all ${total - 1} half-moves (${userAccuracy}% accuracy for ${userColor === 'w' ? 'White' : 'Black'}). Found ${greatMoves} strong moves, ${inaccuracies} inaccuracies, ${mistakes} mistakes, and ${blunders} blunders.`,
+      turningPoints: rankedMoments.map((m) => ({
+        ply: m.ply,
+        moveLabel: `${m.moveNumber}${m.side === 'White' ? '.' : '...'} ${m.san}`,
+        badge: m.classification,
+        side: m.side,
+        isUserMove: m.isUserMove,
+        evalSwing: `${m.evalBefore} → ${m.evalAfter}`,
+        playedSan: m.san,
+        playedFrom: m.from,
+        playedTo: m.to,
+        bestSan: m.bestAlternativeSan,
+        bestFrom: m.bestAlternativeFrom,
+        bestTo: m.bestAlternativeTo,
+        fenBefore: m.fenBefore,
+        coachingNote:
+          m.classification.includes('Great') || m.classification.includes('Brilliant')
+            ? `Strong decision (${m.evalBefore} → ${m.evalAfter}): improved piece activity and kept control of the position.`
+            : `Evaluation shifted ${m.evalBefore} → ${m.evalAfter}. Stockfish preferred ${m.bestAlternativeSan} to maintain stability and counter threats.`,
+      })),
+    };
+
+    try {
+      const prompt = `Provide a Chess.com-style full game breakdown and highlight-by-highlight narrative for this match.
+Game: ${activeGame.white} (White) vs ${activeGame.black} (Black), Result: ${activeGame.result}, Opening: ${activeGame.opening}.
+User played as: ${userColor === 'w' ? 'White' : 'Black'} (Accuracy: ${userAccuracy}%).
+Summary counts: ${greatMoves} great/brilliant moves, ${inaccuracies} inaccuracies, ${mistakes} mistakes, ${blunders} blunders.
+
+KEY TURNING POINTS FROM STOCKFISH:
+${JSON.stringify(rankedMoments, null, 2)}
+
+Return ONLY a valid JSON object with:
+{
+  "headline": "Short 5-7 word title capturing the story of the game",
+  "narrativeSummary": "3-4 direct sentences telling the full story of the game from opening through middlegame/endgame—what went well, where the turning point happened, and what decided the result.",
+  "turningPoints": [
+    {
+      "ply": 14,
+      "moveLabel": "7... Nxd5",
+      "badge": "Blunder | Mistake | Inaccuracy | Great Move | Brilliant",
+      "side": "White or Black",
+      "isUserMove": true,
+      "evalSwing": "+0.8 → -2.4",
+      "playedSan": "Nxd5",
+      "playedFrom": "f6",
+      "playedTo": "d5",
+      "bestSan": "Be7",
+      "bestFrom": "f8",
+      "bestTo": "e7",
+      "fenBefore": "exact fenBefore from telemetry",
+      "coachingNote": "2 clear, concrete sentences explaining either why this move was strong or why it lost advantage and how the better move worked."
+    }
+  ]
+}`;
+
+      const rawNarrative = await callCoachAI(prompt, true);
+      const stripped = rawNarrative.replace(/```json/gi, '').replace(/```/g, '').trim();
+      const fIdx = stripped.indexOf('{');
+      const lIdx = stripped.lastIndexOf('}');
+      if (fIdx !== -1 && lIdx > fIdx) {
+        const parsed = JSON.parse(stripped.slice(fIdx, lIdx + 1).replace(/,\s*([\]}])/g, '$1'));
+        if (parsed && parsed.narrativeSummary && Array.isArray(parsed.turningPoints)) {
+          generatedReport = parsed;
+        }
+      }
+    } catch (err) {
+      console.warn('AI narrative fallback used:', err);
+    } finally {
+      setGeneratingNarrative(false);
+    }
+
+    setGames((prev) =>
+      prev.map((g) =>
+        g.id === activeGame.id
+          ? {
+              ...g,
+              frames: updatedFrames,
+              analyzed: true,
+              engineUsed: engineLabel,
+              blunders,
+              mistakes,
+              inaccuracies,
+              greatMoves,
+              userAccuracy,
+              gameReviewReport: generatedReport,
+            }
+          : g
+      )
+    );
+
+    if (generatedReport.turningPoints?.length > 0) {
+      jumpToGameHighlight(generatedReport.turningPoints[0], 0);
+    }
+    notify(`Full Game Review complete (${userAccuracy}% accuracy)!`);
+  };
+
+  const jumpToGameHighlight = (tp, idx) => {
+    if (!tp) return;
+    setActiveHighlightIdx(idx);
+    if (typeof tp.ply === 'number' && activeGame) {
+      setCurrentPly(Math.min(tp.ply, activeGame.frames.length - 1));
+    }
+
+    const isPositiveMove =
+      (tp.badge || '').toLowerCase().includes('great') ||
+      (tp.badge || '').toLowerCase().includes('brilliant');
+
+    setInspectedCard({
+      title: `${tp.moveLabel} (${tp.badge})`,
+      evalSwing: tp.evalSwing,
+      fen: tp.fenBefore || null,
+      badMove: isPositiveMove ? '' : tp.playedSan,
+      badFrom: isPositiveMove ? '' : (tp.playedFrom || '').toLowerCase(),
+      badTo: isPositiveMove ? '' : (tp.playedTo || '').toLowerCase(),
+      bestMove: isPositiveMove ? tp.playedSan : tp.bestSan,
+      bestFrom: (isPositiveMove ? tp.playedFrom : tp.bestFrom || '').toLowerCase(),
+      bestTo: (isPositiveMove ? tp.playedTo : tp.bestTo || '').toLowerCase(),
+      explanation: tp.coachingNote,
+    });
+
+    setMoveExplanation(`${tp.moveLabel} — ${tp.badge} (${tp.evalSwing}):\n${tp.coachingNote}`);
+  };
+
+  const handleExplainCurrentMove = async () => {
+    if (!activeGame || !currentFrame) return;
+    setLoadingMoveExplain(true);
+    setMoveExplanation('');
+
+    const prevFrame = currentPly > 0 ? activeGame.frames[currentPly - 1] : null;
+    const isStart = currentPly === 0;
+    const bestMoveHint =
+      prevFrame?.bestMove?.san ||
+      currentFrame.bestMove?.san ||
+      'developing central pieces';
+
+    const prompt = isStart
+      ? `We are at the starting position of ${activeGame.white} vs ${activeGame.black} (${activeGame.opening}). Give a crisp 3-bullet plan for White and Black.`
+      : `Analyze this position from ${activeGame.white} vs ${activeGame.black} (${activeGame.opening}).
+FEN before move: ${prevFrame?.fen || currentFrame.fen}
+Move played: ${currentFrame.turn === 'w' ? 'White' : 'Black'} played ${currentFrame.san} (from ${currentFrame.from} to ${currentFrame.to}).
+Evaluation before: ${prevFrame?.eval ?? 0.2}, Evaluation after: ${currentFrame.eval}.
+Stockfish top candidate: ${bestMoveHint}.
+Explain in 3 concise, plain-English bullet points: (1) what ${currentFrame.san} accomplished or missed, (2) any tactical threats or hanging pieces on the board, and (3) how ${bestMoveHint} works.`;
+
+    try {
+      const reply = await callCoachAI(prompt, false);
+      setMoveExplanation(reply);
+    } catch (err) {
+      setMoveExplanation(`Could not fetch explanation: ${err.message}`);
+    } finally {
+      setLoadingMoveExplain(false);
     }
   };
 
   // ==========================================================================
-  // MULTI-GAME STOCKFISH TELEMETRY AGGREGATOR (LAST 15 GAMES)
+  // MULTI-GAME STOCKFISH TELEMETRY AGGREGATOR (15 / 20 / 30 GAMES)
   // ==========================================================================
   const buildStockfishTelemetryDossier = async (targetGames) => {
     const sfWorker = await createStockfishWorker();
@@ -1127,7 +1393,6 @@ export default function App() {
           playerLower && game.black.toLowerCase() === playerLower;
         const userColor = userIsBlack ? 'b' : 'w';
 
-        // Determine W/L/D for user
         let outcome = 'draw';
         if (game.result === '1-0') outcome = userColor === 'w' ? 'win' : 'loss';
         else if (game.result === '0-1') outcome = userColor === 'b' ? 'win' : 'loss';
@@ -1150,7 +1415,6 @@ export default function App() {
         else if (outcome === 'loss') openingStats[openingKey].losses += 1;
         else openingStats[openingKey].draws += 1;
 
-        // Evaluate up to ply 50 (25 full moves) per game with Stockfish
         const maxPly = Math.min(game.frames.length - 1, 50);
         const evals = new Array(maxPly + 1);
 
@@ -1172,7 +1436,6 @@ export default function App() {
           }
         }
 
-        // Analyze user moves in this game
         let hadWinningAdvantage = false;
         for (let ply = 1; ply <= maxPly; ply++) {
           const currFrame = game.frames[ply];
@@ -1187,7 +1450,6 @@ export default function App() {
           const prevEvalWhite = evals[ply - 1].evalWhite;
           const currEvalWhite = evals[ply].evalWhite;
 
-          // Positive drop means the user lost advantage
           const userEvalBefore = userColor === 'w' ? prevEvalWhite : -prevEvalWhite;
           const userEvalAfter = userColor === 'w' ? currEvalWhite : -currEvalWhite;
           if (userEvalBefore >= 2.0) hadWinningAdvantage = true;
@@ -1202,7 +1464,6 @@ export default function App() {
           phaseMetrics[phase].cpLossSum += cpLoss;
           if (evalDrop >= 2.0) phaseMetrics[phase].blunders += 1;
 
-          // Track Opening Leak Rate (first 10 moves)
           if (fullMoveNumber <= 10) {
             openingStats[openingKey].openingCpLossSum += cpLoss;
             openingStats[openingKey].openingMoveCount += 1;
@@ -1233,16 +1494,12 @@ export default function App() {
             evalDrop: evalDrop.toFixed(1),
           };
 
-          // Flag major blunders & tactical misses (eval drop >= 1.5)
           if (evalDrop >= 1.5) {
             allUserBlunders.push(record);
-
-            // Missed winning tactic if user had an advantage (+1.0 or better) and dropped >= 2.0
             if (userEvalBefore >= 1.0 && evalDrop >= 2.0) {
               recurringTacticalMisses.push(record);
             }
           } else if (evalDrop >= 0.6 && allUserBlunders.length < 10) {
-            // Keep notable inaccuracies as backup candidates so cards still populate
             allUserBlunders.push(record);
           }
         }
@@ -1266,7 +1523,6 @@ export default function App() {
         o.openingMoveCount > 0 ? Math.round(o.openingCpLossSum / o.openingMoveCount) : 0,
     }));
 
-    // Sort blunders by largest eval drop
     allUserBlunders.sort((a, b) => parseFloat(b.evalDrop) - parseFloat(a.evalDrop));
 
     const phaseBreakdown = Object.entries(phaseMetrics).map(([phase, data]) => ({
@@ -1291,7 +1547,6 @@ export default function App() {
     };
   };
 
-  // Extract a valid JSON object even if Gemini adds markdown fences or surrounding text
   function parseAuditJsonSafely(rawText) {
     if (!rawText || typeof rawText !== 'string') {
       throw new Error('Empty response from AI coach.');
@@ -1316,7 +1571,6 @@ export default function App() {
       }
     }
 
-    // Fallback if model returned a bare array
     const startIdx = stripped.indexOf('[');
     const endIdx = stripped.lastIndexOf(']');
     if (startIdx !== -1 && endIdx > startIdx) {
@@ -1332,94 +1586,6 @@ export default function App() {
     throw new Error('AI response did not contain valid audit JSON.');
   }
 
-  // ==========================================================================
-  // GEMINI COACH CALLER & SINGLE-POSITION EXPLAINER
-  // ==========================================================================
-  const callCoachAI = async (prompt) => {
-    if (workerEndpoint.trim()) {
-      const idToken = user ? await user.getIdToken(true) : '';
-      const res = await fetch(workerEndpoint.trim(), {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
-        },
-        body: JSON.stringify({ prompt }),
-      });
-
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || `Worker returned HTTP ${res.status}`);
-      }
-      return data.reply;
-    }
-
-    if (directGeminiKey.trim()) {
-      const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${directGeminiKey.trim()}`;
-      const res = await fetch(apiUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          systemInstruction: {
-            parts: [
-              {
-                text: 'You are a direct, analytical chess coach. Avoid cheerleading, patronizing metaphors, or long notation chains. Explain concrete piece relationships, threats, and tactical refutations in plain, clear English.',
-              },
-            ],
-          },
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error?.message || 'Direct Gemini API call failed.');
-      }
-      return data?.candidates?.[0]?.content?.parts?.[0]?.text || 'No response generated.';
-    }
-
-    throw new Error('No Cloudflare Worker URL or Gemini API Key configured.');
-  };
-
-  const handleExplainCurrentMove = async () => {
-    if (!activeGame) return;
-    setLoadingMoveExplain(true);
-    setMoveExplanation('');
-
-    try {
-      const activeFen = inspectedCard?.fen || currentFrame?.fen || '';
-      const playedMove = inspectedCard?.badMove || currentFrame?.san || 'Starting position';
-      const bestSuggestion =
-        inspectedCard?.bestMove || currentFrame?.bestMove?.san || '';
-
-      const evalDisplay = inspectedCard
-        ? inspectedCard.evalSwing
-        : currentFrame?.mate !== null && currentFrame?.mate !== undefined
-        ? `Mate in ${Math.abs(currentFrame.mate)}`
-        : `${currentFrame?.eval > 0 ? '+' : ''}${currentFrame?.eval ?? 0}`;
-
-      const prompt = `Analyze this exact chess position directly and concisely (no cheerleading, no long notation chains):
-- Match: ${activeGame.white} vs ${activeGame.black} (${activeGame.opening})
-- FEN: ${activeFen}
-- Move under review: ${playedMove} (Evaluation: ${evalDisplay})
-${bestSuggestion ? `- Stockfish recommended move: ${bestSuggestion}` : ''}
-
-Give 3 short, direct bullet points in plain English:
-1. What changed tactically or structurally on the board after ${playedMove}.
-2. Which specific squares, files, or undefended pieces are now vulnerable.
-3. The concrete best plan or refutation from this exact FEN.`;
-
-      const reply = await callCoachAI(prompt);
-      setMoveExplanation(reply);
-    } catch (err) {
-      setMoveExplanation(`Coach connection error: ${err.message}`);
-    } finally {
-      setLoadingMoveExplain(false);
-    }
-  };
-
-  // ==========================================================================
-  // RUN 15-GAME STOCKFISH AGGREGATION + STYLE PROFILE + BLUNDER CARDS
-  // ==========================================================================
   const handleRunStructuredAudit = async () => {
     if (games.length === 0) return;
     setLoadingLongTerm(true);
@@ -1428,8 +1594,8 @@ Give 3 short, direct bullet points in plain English:
     setStyleProfile(null);
 
     try {
-      const recent15 = games.slice(0, 15);
-      const dossier = await buildStockfishTelemetryDossier(recent15);
+      const recentGames = games.slice(0, auditSampleSize);
+      const dossier = await buildStockfishTelemetryDossier(recentGames);
       setTelemetryDossier(dossier);
 
       setBatchScanStatus('Asking Gemini for overall style profile & blunder cards…');
@@ -1449,11 +1615,11 @@ It must contain TWO top-level keys:
 EXACT JSON SCHEMA:
 {
   "styleProfile": {
-    "archetype": "Concise 3-5 word analytical label (e.g., 'Sharp Tactician with Conversion Leaks' or 'Solid Opening, Volatile Middlegame')",
+    "archetype": "Concise 3-5 word analytical label",
     "summary": "2-3 direct sentences describing their overall playing style, pace, and how their games typically unfold.",
     "strengths": [
       "Specific strength backed by their actual Stockfish numbers or opening results (1-2 sentences)",
-      "Second concrete strength observed across these 15 games (1-2 sentences)"
+      "Second concrete strength observed across these games (1-2 sentences)"
     ],
     "weaknesses": [
       "Specific recurring weakness backed by phase CP loss, opening leak rate, or conversion stats (1-2 sentences)",
@@ -1517,9 +1683,6 @@ EXACT JSON SCHEMA:
     }
   };
 
-  // ==========================================================================
-  // CLICK COACHING CARD -> JUMP TO EXACT FEN + DRAW RED & GREEN ARROWS
-  // ==========================================================================
   const handleInspectInsightCard = (card) => {
     const matchedGame =
       games.find((g) => g.id === card.gameId) ||
@@ -1533,7 +1696,6 @@ EXACT JSON SCHEMA:
       }
     }
 
-    // Fallback square extraction if UCI squares weren't populated
     const badFrom = card.badMoveFrom?.toLowerCase() || '';
     const badTo = card.badMoveTo?.toLowerCase() || '';
     let bestFrom = card.bestMoveFrom?.toLowerCase() || '';
@@ -1640,21 +1802,33 @@ EXACT JSON SCHEMA:
     };
   };
 
-  // Green Arrow = Stockfish Best Move (either from clicked Insight Card or current move scan)
-  const greenFromSq = inspectedCard?.bestFrom || currentFrame?.bestMove?.from || '';
-  const greenToSq = inspectedCard?.bestTo || currentFrame?.bestMove?.to || '';
+  const prevFrameForArrows =
+    activeGame && currentPly > 0 ? activeGame.frames[currentPly - 1] : null;
+
+  // Green Arrow = Stockfish Best Move (either from clicked Highlight/Card or previous position's top engine move)
+  const greenFromSq =
+    inspectedCard?.bestFrom ||
+    prevFrameForArrows?.bestMove?.from ||
+    currentFrame?.bestMove?.from ||
+    '';
+  const greenToSq =
+    inspectedCard?.bestTo ||
+    prevFrameForArrows?.bestMove?.to ||
+    currentFrame?.bestMove?.to ||
+    '';
   const greenArrowStart = greenFromSq ? getSquareCenterPct(greenFromSq) : null;
   const greenArrowEnd = greenToSq ? getSquareCenterPct(greenToSq) : null;
 
-  // Red Arrow = User's Bad Move (from clicked Insight Card or flagged blunder/mistake frame)
+  // Red Arrow = User's Bad Move (from clicked Highlight/Card or flagged blunder/mistake/inaccuracy frame)
+  const isErrorTag = ['blunder', 'mistake', 'inaccuracy'].includes(currentFrame?.tag || '');
   const redFromSq =
-    inspectedCard?.badFrom ||
-    (currentFrame?.tag === 'blunder' || currentFrame?.tag === 'mistake' ? currentFrame.from : '');
+    inspectedCard?.badFrom || (isErrorTag ? currentFrame.from : '');
   const redToSq =
-    inspectedCard?.badTo ||
-    (currentFrame?.tag === 'blunder' || currentFrame?.tag === 'mistake' ? currentFrame.to : '');
+    inspectedCard?.badTo || (isErrorTag ? currentFrame.to : '');
   const redArrowStart = redFromSq ? getSquareCenterPct(redFromSq) : null;
   const redArrowEnd = redToSq ? getSquareCenterPct(redToSq) : null;
+
+  const gameTurningPoints = activeGame?.gameReviewReport?.turningPoints || [];
 
   return (
     <div className="min-h-screen bg-[#141210] text-[#F3EFEA] flex flex-col pb-safe">
@@ -1699,7 +1873,7 @@ EXACT JSON SCHEMA:
               }`}
             >
               <BookOpen className="w-3.5 h-3.5" />
-              <span>Board &amp; Move Review</span>
+              <span>Game Review &amp; Breakdown</span>
             </button>
             <button
               onClick={() => setActiveTab('insights')}
@@ -1710,7 +1884,7 @@ EXACT JSON SCHEMA:
               }`}
             >
               <TrendingUp className="w-3.5 h-3.5" />
-              <span>Stockfish + AI Audit ({games.length})</span>
+              <span>Multi-Game Audit ({games.length})</span>
             </button>
           </nav>
         </div>
@@ -1778,7 +1952,7 @@ EXACT JSON SCHEMA:
             }`}
           >
             <BookOpen className="w-3.5 h-3.5" />
-            <span>Board Review</span>
+            <span>Game Review</span>
           </button>
           <button
             onClick={() => setActiveTab('insights')}
@@ -1789,7 +1963,7 @@ EXACT JSON SCHEMA:
             }`}
           >
             <TrendingUp className="w-3.5 h-3.5" />
-            <span>AI Audit ({games.length})</span>
+            <span>Multi-Game Audit ({games.length})</span>
           </button>
         </div>
       </header>
@@ -1900,7 +2074,7 @@ EXACT JSON SCHEMA:
       )}
 
       {/* ==================================================================== */}
-      {/* VIEW 1: MOVE-BY-MOVE BOARD & DUAL RED/GREEN ARROWS                   */}
+      {/* VIEW 1: FULL GAME REVIEW, EVAL CURVE & NARRATIVE BREAKDOWN           */}
       {/* ==================================================================== */}
       {games.length > 0 && activeTab === 'review' && (
         <main className="flex-1 max-w-7xl w-full mx-auto p-3.5 sm:p-6 grid grid-cols-1 lg:grid-cols-12 gap-4 sm:gap-6">
@@ -1924,7 +2098,7 @@ EXACT JSON SCHEMA:
           </div>
 
           {/* LEFT COLUMN: SAVED GAMES LIBRARY (Desktop 3 cols) */}
-          <aside className="hidden lg:flex lg:col-span-3 bg-[#1D1916] border border-[#302923] rounded-2xl p-4 flex-col max-h-[82vh]">
+          <aside className="hidden lg:flex lg:col-span-3 bg-[#1D1916] border border-[#302923] rounded-2xl p-4 flex-col max-h-[85vh]">
             <div className="flex items-center justify-between mb-2">
               <h2 className="font-serif font-bold text-sm text-[#F3EFEA]">
                 All Games ({games.length})
@@ -1948,7 +2122,7 @@ EXACT JSON SCHEMA:
             />
 
             <div className="space-y-2 overflow-y-auto pr-1 flex-1">
-              {filteredGames.map((g) => {
+              {filteredGames.map((g, idx) => {
                 const isSelected = g.id === activeGame?.id;
                 return (
                   <button
@@ -1966,7 +2140,14 @@ EXACT JSON SCHEMA:
                     }`}
                   >
                     <div className="flex items-center justify-between text-xs font-semibold text-[#F3EFEA] mb-0.5">
-                      <span className="truncate">{g.white}</span>
+                      <span className="truncate">
+                        {idx === 0 && (
+                          <span className="text-[9px] font-mono uppercase bg-[#4E8B63]/25 text-[#6BB584] px-1.5 py-0.5 rounded mr-1.5">
+                            Latest
+                          </span>
+                        )}
+                        {g.white}
+                      </span>
                       <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-[#2B241E] text-[#D98A3C]">
                         {g.result}
                       </span>
@@ -1981,7 +2162,7 @@ EXACT JSON SCHEMA:
                       <span>{g.date}</span>
                       {g.analyzed ? (
                         <span className="text-[#6BB584] font-semibold">
-                          {g.blunders}B · {g.mistakes}M
+                          {g.userAccuracy}% Acc · {g.blunders}B
                         </span>
                       ) : (
                         <span>{Math.floor((g.frames.length - 1) / 2)}m</span>
@@ -1993,20 +2174,27 @@ EXACT JSON SCHEMA:
             </div>
           </aside>
 
-          {/* CENTER COLUMN: INTERACTIVE CHESSBOARD & RED/GREEN ARROWS (5 cols) */}
+          {/* CENTER COLUMN: INTERACTIVE CHESSBOARD, EVAL CURVE & PLAYBACK (5 cols) */}
           <section className="lg:col-span-5 flex flex-col items-center">
             {inspectedCard && (
               <div className="w-full max-w-[460px] mb-2 p-2.5 rounded-xl bg-[#241F1B] border border-[#4E8B63] flex items-center justify-between gap-2 text-xs">
                 <div className="truncate">
-                  <span className="font-bold text-[#F27D74]">Red: {inspectedCard.badMove}</span>
-                  {' · '}
-                  <span className="font-bold text-[#6BB584]">Green: {inspectedCard.bestMove}</span>
+                  {inspectedCard.badMove && (
+                    <span className="font-bold text-[#F27D74] mr-2">
+                      Red: {inspectedCard.badMove}
+                    </span>
+                  )}
+                  {inspectedCard.bestMove && (
+                    <span className="font-bold text-[#6BB584]">
+                      Green: {inspectedCard.bestMove}
+                    </span>
+                  )}
                 </div>
                 <button
                   onClick={() => setInspectedCard(null)}
                   className="text-[11px] underline text-[#A89E94] hover:text-[#F3EFEA] shrink-0 cursor-pointer"
                 >
-                  Exit FEN Pin
+                  Clear Pin
                 </button>
               </div>
             )}
@@ -2160,8 +2348,80 @@ EXACT JSON SCHEMA:
               </button>
             </div>
 
-            {/* Thumb-Friendly Playback & Stockfish Scan Toolbar */}
-            <div className="w-full max-w-[460px] mt-1.5 bg-[#1D1916] border border-[#342C26] rounded-xl p-2 flex items-center justify-between gap-1.5">
+            {/* CLICKABLE EVALUATION CURVE (Chess.com-style Advantage Timeline) */}
+            {activeGame && activeGame.frames.length > 2 && (
+              <div className="w-full max-w-[460px] mt-1 bg-[#1D1916] border border-[#302923] rounded-xl p-2.5">
+                <div className="flex items-center justify-between text-[10px] font-mono text-[#9E9388] mb-1">
+                  <span>EVALUATION CURVE (TAP TO JUMP)</span>
+                  {activeGame.userAccuracy !== null && (
+                    <span className="text-[#6BB584] font-bold">
+                      Accuracy: {activeGame.userAccuracy}%
+                    </span>
+                  )}
+                </div>
+                <svg
+                  viewBox={`0 0 ${Math.max(10, activeGame.frames.length - 1)} 40`}
+                  preserveAspectRatio="none"
+                  className="w-full h-12 rounded-lg overflow-hidden bg-[#141210] border border-[#2A241F] cursor-pointer"
+                  onClick={(e) => {
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+                    const targetPly = Math.round(pct * (activeGame.frames.length - 1));
+                    setInspectedCard(null);
+                    setCurrentPly(targetPly);
+                  }}
+                >
+                  {/* Midline (0.0 equal) */}
+                  <line
+                    x1="0"
+                    y1="20"
+                    x2={activeGame.frames.length - 1}
+                    y2="20"
+                    stroke="#362E28"
+                    strokeWidth="0.4"
+                  />
+                  {/* White Advantage Area Fill */}
+                  <polygon
+                    fill="#6BB584"
+                    fillOpacity="0.32"
+                    points={[
+                      `0,20`,
+                      ...activeGame.frames.map((f, idx) => {
+                        const clamped = Math.max(-6, Math.min(6, f.eval || 0));
+                        const y = 20 - (clamped / 6) * 18;
+                        return `${idx},${y.toFixed(2)}`;
+                      }),
+                      `${activeGame.frames.length - 1},20`,
+                    ].join(' ')}
+                  />
+                  {/* Evaluation Polyline */}
+                  <polyline
+                    fill="none"
+                    stroke="#E6DFD6"
+                    strokeWidth="0.55"
+                    points={activeGame.frames
+                      .map((f, idx) => {
+                        const clamped = Math.max(-6, Math.min(6, f.eval || 0));
+                        const y = 20 - (clamped / 6) * 18;
+                        return `${idx},${y.toFixed(2)}`;
+                      })
+                      .join(' ')}
+                  />
+                  {/* Current Move Scrubber Bar */}
+                  <line
+                    x1={currentPly}
+                    y1="0"
+                    x2={currentPly}
+                    y2="40"
+                    stroke="#E6A15C"
+                    strokeWidth="0.7"
+                  />
+                </svg>
+              </div>
+            )}
+
+            {/* Thumb-Friendly Playback & Full Game Review Trigger */}
+            <div className="w-full max-w-[460px] mt-2 bg-[#1D1916] border border-[#342C26] rounded-xl p-2 flex items-center justify-between gap-1.5">
               <div className="flex items-center gap-0.5 sm:gap-1">
                 <button
                   onClick={() => {
@@ -2212,32 +2472,163 @@ EXACT JSON SCHEMA:
 
               <button
                 onClick={analyzeActiveGameWithStockfish}
-                disabled={!!analyzingProgress}
+                disabled={!!analyzingProgress || generatingNarrative}
                 className="bg-[#4E8B63] hover:bg-[#3F7552] disabled:opacity-60 text-[#F3EFEA] text-xs font-semibold px-3 py-2.5 sm:py-2 rounded-lg flex items-center gap-1.5 transition cursor-pointer shrink-0"
               >
-                <Cpu className={`w-3.5 h-3.5 ${analyzingProgress ? 'animate-spin' : ''}`} />
+                {analyzingProgress || generatingNarrative ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Award className="w-3.5 h-3.5" />
+                )}
                 <span>
                   {analyzingProgress
-                    ? `${analyzingProgress.current}/${analyzingProgress.total}`
-                    : 'Stockfish Scan'}
+                    ? `Eval ${analyzingProgress.current}/${analyzingProgress.total}`
+                    : generatingNarrative
+                    ? 'Writing Story…'
+                    : activeGame?.analyzed
+                    ? 'Re-Run Review'
+                    : 'Full Game Review'}
                 </span>
               </button>
             </div>
           </section>
 
-          {/* RIGHT COLUMN: MOVE SHEET & ANALYTICAL COACH BREAKDOWN (4 cols) */}
-          <section className="lg:col-span-4 flex flex-col gap-4 lg:max-h-[82vh]">
-            <div className="bg-[#1D1916] border border-[#302923] rounded-2xl p-4 flex-1 overflow-y-auto max-h-56 lg:max-h-none min-h-[160px]">
-              <div className="flex items-center justify-between mb-2.5">
+          {/* RIGHT COLUMN: MATCH BREAKDOWN NARRATIVE, HIGHLIGHTS & MOVE SHEET (4 cols) */}
+          <section className="lg:col-span-4 flex flex-col gap-4 lg:max-h-[85vh] overflow-y-auto pr-0.5">
+            {/* CHESS.COM-STYLE MATCH BREAKDOWN & HIGHLIGHT WALKTHROUGH */}
+            <div className="bg-[#1D1916] border border-[#302923] rounded-2xl p-4 flex flex-col gap-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-[#6BB584]">
+                  <Sparkles className="w-4 h-4" />
+                  <h3 className="font-serif font-bold text-sm">Full Match Breakdown</h3>
+                </div>
+                {gameTurningPoints.length > 0 && (
+                  <button
+                    onClick={() => {
+                      const nextIdx = (activeHighlightIdx + 1) % gameTurningPoints.length;
+                      jumpToGameHighlight(gameTurningPoints[nextIdx], nextIdx);
+                    }}
+                    className="bg-[#D98A3C] hover:bg-[#C47930] text-[#141210] text-xs font-bold px-2.5 py-1 rounded-lg flex items-center gap-1 transition cursor-pointer"
+                  >
+                    <Play className="w-3 h-3 fill-current" />
+                    <span>
+                      {activeHighlightIdx === -1
+                        ? 'Start Highlights'
+                        : `Next Highlight (${activeHighlightIdx + 1}/${gameTurningPoints.length})`}
+                    </span>
+                  </button>
+                )}
+              </div>
+
+              {activeGame?.analyzed && (
+                <div className="grid grid-cols-4 gap-1.5 text-center font-mono text-[11px]">
+                  <div className="bg-[#16241B] border border-[#2A4735] rounded-lg py-1.5">
+                    <div className="font-bold text-[#6BB584]">{activeGame.greatMoves}</div>
+                    <div className="text-[9px] text-[#9E9388]">Great</div>
+                  </div>
+                  <div className="bg-[#2B241A] border border-[#4D3D27] rounded-lg py-1.5">
+                    <div className="font-bold text-[#E6A15C]">{activeGame.inaccuracies}</div>
+                    <div className="text-[9px] text-[#9E9388]">Inacc.</div>
+                  </div>
+                  <div className="bg-[#2E2017] border border-[#593824] rounded-lg py-1.5">
+                    <div className="font-bold text-[#F29D52]">{activeGame.mistakes}</div>
+                    <div className="text-[9px] text-[#9E9388]">Mistake</div>
+                  </div>
+                  <div className="bg-[#331816] border border-[#6E2C27] rounded-lg py-1.5">
+                    <div className="font-bold text-[#F27D74]">{activeGame.blunders}</div>
+                    <div className="text-[9px] text-[#9E9388]">Blunder</div>
+                  </div>
+                </div>
+              )}
+
+              {activeGame?.gameReviewReport ? (
+                <div className="space-y-3">
+                  <div className="bg-[#141210] border border-[#2C2520] rounded-xl p-3">
+                    <div className="font-serif font-bold text-sm text-[#F3EFEA] mb-1">
+                      {activeGame.gameReviewReport.headline}
+                    </div>
+                    <p className="text-xs text-[#D8CFC6] leading-6">
+                      {activeGame.gameReviewReport.narrativeSummary}
+                    </p>
+                  </div>
+
+                  {/* Highlight-by-Highlight Turning Point Cards */}
+                  <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
+                    {gameTurningPoints.map((tp, idx) => {
+                      const isPositive =
+                        (tp.badge || '').toLowerCase().includes('great') ||
+                        (tp.badge || '').toLowerCase().includes('brilliant');
+                      const isSelectedTp = activeHighlightIdx === idx;
+
+                      return (
+                        <button
+                          key={idx}
+                          onClick={() => jumpToGameHighlight(tp, idx)}
+                          className={`w-full text-left p-3 rounded-xl border transition cursor-pointer ${
+                            isSelectedTp
+                              ? 'bg-[#28221D] border-[#4E8B63]'
+                              : 'bg-[#141210] border-[#2C2520] hover:border-[#4A3F37]'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2 mb-1">
+                            <span className="font-mono text-xs font-bold text-[#F3EFEA]">
+                              {tp.moveLabel}
+                            </span>
+                            <span
+                              className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded ${
+                                isPositive
+                                  ? 'bg-[#16241B] text-[#6BB584]'
+                                  : 'bg-[#331816] text-[#F27D74]'
+                              }`}
+                            >
+                              {tp.badge} ({tp.evalSwing})
+                            </span>
+                          </div>
+                          <p className="text-xs text-[#D8CFC6] leading-5 mb-1.5">
+                            {tp.coachingNote}
+                          </p>
+                          {!isPositive && tp.bestSan && (
+                            <div className="text-[11px] font-mono text-[#6BB584]">
+                              Better was: <strong>{tp.bestSan}</strong>
+                            </div>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : (
+                <div className="bg-[#141210] border border-[#2C2520] rounded-xl p-3.5 text-xs text-[#9E9388] leading-6">
+                  Tap <strong>"Full Game Review"</strong> below the board to run a complete Stockfish evaluation curve across this match and get an AI highlight-by-highlight narrative of your best moves, mistakes, and blunders.
+                </div>
+              )}
+            </div>
+
+            {/* MOVE SHEET */}
+            <div className="bg-[#1D1916] border border-[#302923] rounded-2xl p-4 max-h-60 overflow-y-auto">
+              <div className="flex items-center justify-between mb-2">
                 <h3 className="font-serif font-bold text-sm text-[#F3EFEA]">
                   Move Sheet
                 </h3>
-                {activeGame?.engineUsed && (
-                  <span className="text-[10px] font-mono text-[#6BB584] bg-[#16241B] border border-[#2A4735] px-2 py-0.5 rounded">
-                    {activeGame.engineUsed}
-                  </span>
-                )}
+                <button
+                  onClick={handleExplainCurrentMove}
+                  disabled={loadingMoveExplain}
+                  className="text-[11px] font-semibold text-[#6BB584] hover:underline flex items-center gap-1 cursor-pointer"
+                >
+                  {loadingMoveExplain ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-3 h-3" />
+                  )}
+                  <span>Explain Current Move</span>
+                </button>
               </div>
+
+              {moveExplanation && (
+                <div className="mb-3 text-xs text-[#E6DFD6] leading-6 whitespace-pre-wrap bg-[#141210] p-3 rounded-xl border border-[#2C2520]">
+                  {moveExplanation}
+                </div>
+              )}
 
               <div className="grid grid-cols-2 gap-1 font-mono text-xs">
                 {activeGame?.frames.slice(1).map((frame, idx) => {
@@ -2253,7 +2644,7 @@ EXACT JSON SCHEMA:
                         setCurrentPly(frame.ply);
                         setMoveExplanation('');
                       }}
-                      className={`flex items-center justify-between px-2.5 py-2 sm:py-1.5 rounded-lg text-left transition cursor-pointer ${
+                      className={`flex items-center justify-between px-2.5 py-1.5 rounded-lg text-left transition cursor-pointer ${
                         isActive
                           ? 'bg-[#4E8B63] text-[#F3EFEA] font-semibold'
                           : 'hover:bg-[#28221D] text-[#D8CFC6]'
@@ -2276,9 +2667,14 @@ EXACT JSON SCHEMA:
                           ?
                         </span>
                       )}
-                      {frame.tag === 'great' && (
+                      {frame.tag === 'inaccuracy' && (
+                        <span className="text-[10px] px-1.5 rounded bg-[#8C6D3F] text-white">
+                          ?!
+                        </span>
+                      )}
+                      {(frame.tag === 'great' || frame.tag === 'brilliant') && (
                         <span className="text-[10px] px-1.5 rounded bg-[#388E3C] text-white">
-                          !
+                          {frame.tag === 'brilliant' ? '!!' : '!'}
                         </span>
                       )}
                     </button>
@@ -2286,55 +2682,12 @@ EXACT JSON SCHEMA:
                 })}
               </div>
             </div>
-
-            {/* Coach Panel */}
-            <div className="bg-[#1D1916] border border-[#302923] rounded-2xl p-4 flex flex-col gap-3">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-1.5 text-[#6BB584]">
-                  <Sparkles className="w-4 h-4" />
-                  <h3 className="font-serif font-bold text-sm">Position Breakdown</h3>
-                </div>
-                <button
-                  onClick={handleExplainCurrentMove}
-                  disabled={loadingMoveExplain}
-                  className="bg-[#4E8B63] hover:bg-[#3F7552] disabled:opacity-50 text-[#F3EFEA] text-xs font-semibold px-3 py-1.5 rounded-lg flex items-center gap-1.5 transition cursor-pointer"
-                >
-                  {loadingMoveExplain ? (
-                    <>
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      <span>Analyzing…</span>
-                    </>
-                  ) : (
-                    <span>Analyze Position</span>
-                  )}
-                </button>
-              </div>
-
-              {(inspectedCard || currentFrame?.bestMove) && (
-                <div className="p-2.5 rounded-xl bg-[#16241B] border border-[#2A4735] text-xs text-[#C8E6D0]">
-                  <span className="inline-block w-2 h-2 rounded-full bg-[#E53935] mr-1.5" />
-                  <strong>Played:</strong>{' '}
-                  <span className="font-mono">{inspectedCard?.badMove || currentFrame?.san}</span>
-                  {'   '}
-                  <span className="inline-block w-2 h-2 rounded-full bg-[#43A047] ml-2 mr-1.5" />
-                  <strong>Best:</strong>{' '}
-                  <span className="font-mono font-bold">
-                    {inspectedCard?.bestMove || currentFrame?.bestMove?.san}
-                  </span>
-                </div>
-              )}
-
-              <div className="text-[13px] text-[#E6DFD6] leading-7 whitespace-pre-wrap max-h-60 overflow-y-auto bg-[#141210] p-3.5 rounded-xl border border-[#2C2520]">
-                {moveExplanation ||
-                  'Click any card in "AI Audit" to load its exact FEN with Red/Green arrows here, or tap "Analyze Position" on any move.'}
-              </div>
-            </div>
           </section>
         </main>
       )}
 
       {/* ==================================================================== */}
-      {/* VIEW 2: STOCKFISH TELEMETRY AGGREGATOR + CLICKABLE JSON BLUNDER CARDS */}
+      {/* VIEW 2: MULTI-GAME STOCKFISH TELEMETRY AGGREGATOR                    */}
       {/* ==================================================================== */}
       {games.length > 0 && activeTab === 'insights' && (
         <main className="flex-1 max-w-5xl w-full mx-auto p-4 sm:p-6 space-y-5 sm:space-y-6">
@@ -2342,30 +2695,50 @@ EXACT JSON SCHEMA:
             <div className="flex flex-wrap items-center justify-between gap-4">
               <div>
                 <h2 className="font-serif text-xl sm:text-2xl font-bold text-[#F3EFEA]">
-                  15-Game Stockfish Telemetry &amp; Blunder Cards
+                  {Math.min(games.length, auditSampleSize)}-Game Stockfish Telemetry &amp; Blunder Cards
                 </h2>
                 <p className="text-xs text-[#9E9388] mt-1">
-                  Aggregates Stockfish evaluations across your last {Math.min(games.length, 15)} games into an overall style profile, strengths/weaknesses, and interactive board cards.
+                  Aggregates Stockfish evaluations across your last {Math.min(games.length, auditSampleSize)} games into an overall style profile, strengths/weaknesses, and interactive board cards.
                 </p>
               </div>
 
-              <button
-                onClick={handleRunStructuredAudit}
-                disabled={loadingLongTerm || games.length === 0}
-                className="w-full sm:w-auto justify-center bg-[#4E8B63] hover:bg-[#3F7552] disabled:opacity-50 text-[#F3EFEA] text-xs font-semibold px-4 py-3 sm:py-2.5 rounded-xl flex items-center gap-2 transition cursor-pointer"
-              >
-                {loadingLongTerm ? (
-                  <>
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>{batchScanStatus || 'Running Stockfish Audit…'}</span>
-                  </>
-                ) : (
-                  <>
-                    <Cpu className="w-4 h-4" />
-                    <span>Run Stockfish + AI Audit</span>
-                  </>
-                )}
-              </button>
+              <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+                <div className="flex items-center bg-[#141210] border border-[#302923] rounded-xl p-1 text-xs font-mono">
+                  {[15, 20, 30].map((count) => (
+                    <button
+                      key={count}
+                      type="button"
+                      disabled={loadingLongTerm}
+                      onClick={() => setAuditSampleSize(count)}
+                      className={`px-2.5 py-1.5 rounded-lg font-semibold transition cursor-pointer ${
+                        auditSampleSize === count
+                          ? 'bg-[#28221D] text-[#6BB584] border border-[#3B322B]'
+                          : 'text-[#9E9388] hover:text-[#F3EFEA]'
+                      }`}
+                    >
+                      {count}g
+                    </button>
+                  ))}
+                </div>
+
+                <button
+                  onClick={handleRunStructuredAudit}
+                  disabled={loadingLongTerm || games.length === 0}
+                  className="flex-1 sm:flex-initial justify-center bg-[#4E8B63] hover:bg-[#3F7552] disabled:opacity-50 text-[#F3EFEA] text-xs font-semibold px-4 py-3 sm:py-2.5 rounded-xl flex items-center gap-2 transition cursor-pointer"
+                >
+                  {loadingLongTerm ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>{batchScanStatus || 'Running Stockfish Audit…'}</span>
+                    </>
+                  ) : (
+                    <>
+                      <Cpu className="w-4 h-4" />
+                      <span>Run Stockfish + AI Audit</span>
+                    </>
+                  )}
+                </button>
+              </div>
             </div>
 
             {insightError && (
@@ -2584,7 +2957,7 @@ EXACT JSON SCHEMA:
           ) : (
             !loadingLongTerm && (
               <div className="bg-[#1D1916] border border-[#302923] rounded-2xl p-8 text-center text-xs text-[#9E9388]">
-                Tap <strong>"Run Stockfish + AI Audit"</strong> above to evaluate your last 15 games with Stockfish and generate clickable blunder cards with Red &amp; Green board arrows.
+                Tap <strong>"Run Stockfish + AI Audit"</strong> above to evaluate your last {Math.min(games.length, auditSampleSize)} games with Stockfish and generate clickable blunder cards with Red &amp; Green board arrows.
               </div>
             )
           )}
@@ -2745,3 +3118,7 @@ EXACT JSON SCHEMA:
     </div>
   );
 }
+```
+
+I have updated `src/App.jsx` with the full Chess.com-style **Full Game Review**—including an interactive **Evaluation Curve Graph**, **Accuracy %**, move badges (`!!`, `!`, `?!`, `?`, `??`), and a **Highlight-by-Highlight AI Coach Narrative** that steps through the defining moments of your match with Red & Green arrows on the board.
+```
