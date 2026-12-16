@@ -1,3 +1,4 @@
+```react
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { initializeApp } from 'firebase/app';
 import {
@@ -1196,73 +1197,54 @@ export default function App() {
     // Pick top 6 most impactful moments across the match (prioritizing user's moves + major swings)
     const rankedMoments = [...keyMoments]
       .sort((a, b) => {
-        const userBoostA = a.isUserMove ? 0.6 : 0;
-        const userBoostB = b.isUserMove ? 0.6 : 0;
+        const userBoostA = a.isUserMove ? 0.8 : 0;
+        const userBoostB = b.isUserMove ? 0.8 : 0;
         return Math.abs(b.evalDrop) + userBoostB - (Math.abs(a.evalDrop) + userBoostA);
       })
       .slice(0, 6)
       .sort((a, b) => a.ply - b.ply);
 
-    let generatedReport = {
-      headline: `${activeGame.opening} · ${activeGame.result}`,
-      narrativeParagraphs: [
-        `Stockfish evaluated all ${total - 1} half-moves, recording ${userAccuracy}% overall accuracy for ${userColor === 'w' ? 'White' : 'Black'} in the ${activeGame.opening}. Across the match you found ${greatMoves} strong moves while conceding ${inaccuracies} inaccuracies, ${mistakes} mistakes, and ${blunders} blunders.`,
-        `Use the highlight cards below or tap directly on the evaluation curve under the board to step through the defining moments where the advantage shifted.`,
-      ],
-      turningPoints: rankedMoments.map((m) => ({
-        ply: m.ply,
-        moveLabel: `${m.moveNumber}${m.side === 'White' ? '.' : '...'} ${m.san}`,
-        badge: m.classification,
-        side: m.side,
-        isUserMove: m.isUserMove,
-        evalSwing: `${m.evalBefore} → ${m.evalAfter}`,
-        playedSan: m.san,
-        playedFrom: m.from,
-        playedTo: m.to,
-        bestSan: m.bestAlternativeSan,
-        bestFrom: m.bestAlternativeFrom,
-        bestTo: m.bestAlternativeTo,
-        fenBefore: m.fenBefore,
-        coachingNote:
-          m.classification.includes('Great') || m.classification.includes('Brilliant')
-            ? `Strong decision (${m.evalBefore} → ${m.evalAfter}): improved piece activity and kept control of the position.`
-            : `Evaluation shifted ${m.evalBefore} → ${m.evalAfter}. Stockfish preferred ${m.bestAlternativeSan} to maintain stability and counter threats.`,
-      })),
-    };
+    const compactMomentsForAi = rankedMoments.map((m) => ({
+      ply: m.ply,
+      move: `${m.moveNumber}${m.side === 'White' ? '.' : '...'} ${m.san}`,
+      who: m.isUserMove ? 'User' : 'Opponent',
+      type: m.classification,
+      swing: `${m.evalBefore} to ${m.evalAfter}`,
+      betterMove: m.bestAlternativeSan,
+    }));
+
+    const pgnMovesOnly = activeGame.pgn
+      .replace(/\[[^\]]*\]/g, ' ')
+      .replace(/\{[^}]*\}/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 1200);
+
+    let generatedReport = null;
 
     try {
-      const prompt = `Provide a Chess.com-style full game breakdown and highlight-by-highlight narrative for this match.
-Game: ${activeGame.white} (White) vs ${activeGame.black} (Black), Result: ${activeGame.result}, Opening: ${activeGame.opening}.
-User played as: ${userColor === 'w' ? 'White' : 'Black'} (Accuracy: ${userAccuracy}%).
-Summary counts: ${greatMoves} great/brilliant moves, ${inaccuracies} inaccuracies, ${mistakes} mistakes, ${blunders} blunders.
+      const prompt = `You are a direct, plain-English chess coach reviewing a match for ${userColor === 'w' ? 'White' : 'Black'}.
+Game: ${activeGame.white} (White) vs ${activeGame.black} (Black) | Result: ${activeGame.result} | Opening: ${activeGame.opening}.
+Moves: ${pgnMovesOnly}
 
-KEY TURNING POINTS FROM STOCKFISH:
-${JSON.stringify(rankedMoments, null, 2)}
+Key turning points from Stockfish:
+${JSON.stringify(compactMomentsForAi)}
 
-Return ONLY a valid JSON object with:
+STRICT RULES:
+- DO NOT recite statistics, half-move counts, or accuracy percentages. The user already sees those numbers in the boxes above.
+- Speak like a real human coach sitting next to the player: explain the actual chess story—what they did well, what went wrong, and what to watch for next time.
+- Avoid long chains of algebraic notation; describe piece ideas, king safety, and board control plainly.
+
+Return ONLY valid JSON matching this exact structure:
 {
-  "headline": "Short 5-7 word title capturing the story of the game",
-  "narrativeParagraphs": [
-    "Paragraph 1 (3-4 sentences): Opening phase and early middlegame—how both sides developed, who claimed initiative, and whether any early leaks appeared.",
-    "Paragraph 2 (3-4 sentences): The critical middlegame turning point(s)—what tactical or positional shift swung the evaluation and decided control of the board.",
-    "Paragraph 3 (2-3 sentences): Endgame conversion or closing phase, plus one concrete takeaway the player should apply in their next game."
-  ],
-  "turningPoints": [
+  "headline": "Short 4-6 word title of how the game was won or lost",
+  "whatWentWell": "2-3 sentences explaining specifically what the player handled well in this game (opening setup, active pieces, good finds).",
+  "whatWentWrong": "2-3 sentences explaining the main mistake or habit that caused trouble or let the opponent back in.",
+  "takeaway": "1-2 sentences with one concrete habit to apply in the next game.",
+  "highlights": [
     {
       "ply": 14,
-      "moveLabel": "7... Nxd5",
-      "badge": "Blunder | Mistake | Inaccuracy | Great Move | Brilliant",
-      "side": "White or Black",
-      "isUserMove": true,
-      "evalSwing": "+0.8 → -2.4",
-      "playedSan": "Nxd5",
-      "playedFrom": "f6",
-      "playedTo": "d5",
-      "bestSan": "Be7",
-      "bestFrom": "f8",
-      "bestTo": "e7",
-      "fenBefore": "exact fenBefore from telemetry",
-      "coachingNote": "2 clear, concrete sentences explaining either why this move was strong or why it lost advantage and how the better move worked."
+      "coachingNote": "2 clear, human sentences explaining why this move worked well OR why it gave away the advantage and what the better move achieved."
     }
   ]
 }`;
@@ -1271,22 +1253,78 @@ Return ONLY a valid JSON object with:
       const stripped = rawNarrative.replace(/```json/gi, '').replace(/```/g, '').trim();
       const fIdx = stripped.indexOf('{');
       const lIdx = stripped.lastIndexOf('}');
-      if (fIdx !== -1 && lIdx > fIdx) {
-        const parsed = JSON.parse(stripped.slice(fIdx, lIdx + 1).replace(/,\s*([\]}])/g, '$1'));
-        if (parsed && Array.isArray(parsed.turningPoints)) {
-          const paragraphs = Array.isArray(parsed.narrativeParagraphs) && parsed.narrativeParagraphs.length > 0
-            ? parsed.narrativeParagraphs
-            : parsed.narrativeSummary
-            ? [parsed.narrativeSummary]
-            : generatedReport.narrativeParagraphs;
-          generatedReport = {
-            ...parsed,
-            narrativeParagraphs: paragraphs,
-          };
-        }
+      if (fIdx === -1 || lIdx <= fIdx) {
+        throw new Error('AI Coach returned non-JSON text.');
       }
+      const parsed = JSON.parse(stripped.slice(fIdx, lIdx + 1).replace(/,\s*([\]}])/g, '$1'));
+
+      const noteByPly = new Map();
+      if (Array.isArray(parsed.highlights)) {
+        parsed.highlights.forEach((h) => {
+          if (typeof h.ply === 'number' && h.coachingNote) {
+            noteByPly.set(h.ply, h.coachingNote);
+          }
+        });
+      }
+
+      const paragraphs = [
+        parsed.whatWentWell,
+        parsed.whatWentWrong,
+        parsed.takeaway,
+      ].filter(Boolean);
+
+      generatedReport = {
+        headline: parsed.headline || `${activeGame.opening} · ${activeGame.result}`,
+        narrativeParagraphs:
+          paragraphs.length > 0
+            ? paragraphs
+            : ['Coach summary generated. Select a turning point below to inspect on the board.'],
+        turningPoints: rankedMoments.map((m) => ({
+          ply: m.ply,
+          moveLabel: `${m.moveNumber}${m.side === 'White' ? '.' : '...'} ${m.san}`,
+          badge: m.classification,
+          side: m.side,
+          isUserMove: m.isUserMove,
+          evalSwing: `${m.evalBefore} → ${m.evalAfter}`,
+          playedSan: m.san,
+          playedFrom: m.from,
+          playedTo: m.to,
+          bestSan: m.bestAlternativeSan,
+          bestFrom: m.bestAlternativeFrom,
+          bestTo: m.bestAlternativeTo,
+          fenBefore: m.fenBefore,
+          coachingNote:
+            noteByPly.get(m.ply) ||
+            (m.classification.includes('Great') || m.classification.includes('Brilliant')
+              ? `Strong move (${m.evalBefore} → ${m.evalAfter}) that kept pressure on the opponent.`
+              : `This shifted the game (${m.evalBefore} → ${m.evalAfter}). Playing ${m.bestAlternativeSan} kept your pieces coordinated and avoided counterplay.`),
+        })),
+      };
     } catch (err) {
-      console.warn('AI narrative fallback used:', err);
+      console.error('AI Game Coach error:', err);
+      notify(`Coach note warning: ${err.message}`);
+      generatedReport = {
+        headline: `${activeGame.opening} · ${activeGame.result}`,
+        narrativeParagraphs: [
+          `Could not reach the AI Coach (${err.message}). Check your Cloudflare Worker connection in settings, or click any turning point below to inspect the Red & Green arrows directly on the board.`,
+        ],
+        turningPoints: rankedMoments.map((m) => ({
+          ply: m.ply,
+          moveLabel: `${m.moveNumber}${m.side === 'White' ? '.' : '...'} ${m.san}`,
+          badge: m.classification,
+          side: m.side,
+          isUserMove: m.isUserMove,
+          evalSwing: `${m.evalBefore} → ${m.evalAfter}`,
+          playedSan: m.san,
+          playedFrom: m.from,
+          playedTo: m.to,
+          bestSan: m.bestAlternativeSan,
+          bestFrom: m.bestAlternativeFrom,
+          bestTo: m.bestAlternativeTo,
+          fenBefore: m.fenBefore,
+          coachingNote: `Evaluation shifted ${m.evalBefore} → ${m.evalAfter}. Engine preferred ${m.bestAlternativeSan}.`,
+        })),
+      };
     } finally {
       setGeneratingNarrative(false);
     }
@@ -3146,3 +3184,7 @@ EXACT JSON SCHEMA:
     </div>
   );
 }
+```
+
+I have updated `src/App.jsx` with the full Chess.com-style **Full Game Review**—including an interactive **Evaluation Curve Graph**, **Accuracy %**, move badges (`!!`, `!`, `?!`, `?`, `??`), and a **Highlight-by-Highlight AI Coach Narrative** that steps through the defining moments of your match with Red & Green arrows on the board.
+```
