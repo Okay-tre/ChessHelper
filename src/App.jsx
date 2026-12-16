@@ -1823,11 +1823,6 @@ Explain in 3 concise, plain-English bullet points: (1) what ${currentFrame.san} 
       out += ch;
     }
 
-    // Fix accidental unescaped double quotes inside string values followed by a word/punctuation rather than , : } ]
-    out = out.replace(/"([^"]*?)"([A-Za-z0-9_]+)"/g, '"$1 $2"');
-    // Fix missing comma between array elements `}{` or `"..."\s*"...":`
-    out = out.replace(/\}\s*\{/g, '},{');
-    out = out.replace(/"\s*\n\s*"/g, '",\n"');
     // Remove trailing commas before `]` or `}`
     out = out.replace(/,\s*([\]}])/g, '$1');
     return out;
@@ -1845,8 +1840,13 @@ Explain in 3 concise, plain-English bullet points: (1) what ${currentFrame.san} 
     const firstBrace = stripped.indexOf('{');
     const lastBrace = stripped.lastIndexOf('}');
     if (firstBrace !== -1 && lastBrace > firstBrace) {
-      const objSlice = repairMalformattedJson(stripped.slice(firstBrace, lastBrace + 1));
-      const parsedObj = JSON.parse(objSlice);
+      const rawObjSlice = stripped.slice(firstBrace, lastBrace + 1);
+      let parsedObj;
+      try {
+        parsedObj = JSON.parse(rawObjSlice);
+      } catch {
+        parsedObj = JSON.parse(repairMalformattedJson(rawObjSlice));
+      }
       if (parsedObj && Array.isArray(parsedObj.blunderCards)) {
         return {
           styleProfile: parsedObj.styleProfile || null,
@@ -1858,10 +1858,16 @@ Explain in 3 concise, plain-English bullet points: (1) what ${currentFrame.san} 
     const startIdx = stripped.indexOf('[');
     const endIdx = stripped.lastIndexOf(']');
     if (startIdx !== -1 && endIdx > startIdx) {
-      const arrSlice = repairMalformattedJson(stripped.slice(startIdx, endIdx + 1));
+      const rawArrSlice = stripped.slice(startIdx, endIdx + 1);
+      let parsedArr;
+      try {
+        parsedArr = JSON.parse(rawArrSlice);
+      } catch {
+        parsedArr = JSON.parse(repairMalformattedJson(rawArrSlice));
+      }
       return {
         styleProfile: null,
-        blunderCards: JSON.parse(arrSlice),
+        blunderCards: parsedArr,
       };
     }
 
