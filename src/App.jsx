@@ -1,3 +1,4 @@
+
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { initializeApp } from 'firebase/app';
 import {
@@ -426,6 +427,54 @@ function makeSafeDocId(rawKey) {
     .slice(0, 64);
 }
 
+// Compact serializer so saved game analyses take only ~4-6 KB per game
+function serializeGameAnalysis(game) {
+  if (!game || !game.analyzed) return null;
+  return {
+    engineUsed: game.engineUsed || 'Stockfish 10 WASM',
+    blunders: game.blunders || 0,
+    mistakes: game.mistakes || 0,
+    inaccuracies: game.inaccuracies || 0,
+    greatMoves: game.greatMoves || 0,
+    userAccuracy: game.userAccuracy ?? null,
+    gameReviewReport: game.gameReviewReport || null,
+    frameEvals: game.frames.map((f) => ({
+      e: f.eval ?? 0,
+      m: f.mate ?? null,
+      t: f.tag ?? null,
+      b: f.bestMove ? { f: f.bestMove.from, t: f.bestMove.to, s: f.bestMove.san } : null,
+    })),
+  };
+}
+
+function hydrateGameWithAnalysis(gameObj, savedAnalysis) {
+  if (!savedAnalysis || !Array.isArray(savedAnalysis.frameEvals)) return gameObj;
+  const hydratedFrames = gameObj.frames.map((frame, idx) => {
+    const ev = savedAnalysis.frameEvals[idx];
+    if (!ev) return frame;
+    return {
+      ...frame,
+      eval: typeof ev.e === 'number' ? ev.e : frame.eval,
+      mate: ev.m ?? null,
+      tag: ev.t ?? null,
+      bestMove: ev.b ? { from: ev.b.f, to: ev.b.t, san: ev.b.s } : null,
+    };
+  });
+
+  return {
+    ...gameObj,
+    frames: hydratedFrames,
+    analyzed: true,
+    engineUsed: savedAnalysis.engineUsed || 'Stockfish 10 WASM',
+    blunders: savedAnalysis.blunders || 0,
+    mistakes: savedAnalysis.mistakes || 0,
+    inaccuracies: savedAnalysis.inaccuracies || 0,
+    greatMoves: savedAnalysis.greatMoves || 0,
+    userAccuracy: savedAnalysis.userAccuracy ?? null,
+    gameReviewReport: savedAnalysis.gameReviewReport || null,
+  };
+}
+
 function parseSinglePgn(rawPgn, index = 0, extraMeta = {}) {
   const headers = {};
   const headerRegex = /\[(\w+)\s+"([^"]*)"\]/g;
@@ -492,7 +541,7 @@ function parseSinglePgn(rawPgn, index = 0, extraMeta = {}) {
 
   const docId = makeSafeDocId(uniqueUrl || `game-${index}-${Date.now()}`);
 
-  return {
+  const baseGame = {
     id: docId,
     uniqueKey: uniqueUrl,
     gameUrl: extraMeta.url || headers.Link || uniqueUrl,
@@ -517,6 +566,10 @@ function parseSinglePgn(rawPgn, index = 0, extraMeta = {}) {
     userAccuracy: null,
     gameReviewReport: null,
   };
+
+  return extraMeta.savedAnalysis
+    ? hydrateGameWithAnalysis(baseGame, extraMeta.savedAnalysis)
+    : baseGame;
 }
 
 function parseBulkPgns(text) {
@@ -632,7 +685,7 @@ export default function App() {
   const [syncingGames, setSyncingGames] = useState(false);
   const [syncProgress, setSyncProgress] = useState('');
 
-  // Games Library
+  // Games Library (Restores cached PGNs + saved Stockfish/AI analyses)
   const [games, setGames] = useState(() => {
     try {
       const saved = localStorage.getItem('ch_games_library');
@@ -644,6 +697,7 @@ export default function App() {
               url: item.uniqueKey,
               end_time: item.endTime,
               time_class: item.timeClass,
+              savedAnalysis: item.savedAnalysis || null,
             })
           );
         }
@@ -683,12 +737,33 @@ export default function App() {
     () => localStorage.getItem('ch_gemini_key') || ''
   );
 
-  // AI Coaching State (Structured JSON Cards + Telemetry Dossier)
+  // AI Coaching State (Restored from localStorage & Firestore on startup)
   const [moveExplanation, setMoveExplanation] = useState('');
   const [loadingMoveExplain, setLoadingMoveExplain] = useState(false);
-  const [telemetryDossier, setTelemetryDossier] = useState(null);
-  const [styleProfile, setStyleProfile] = useState(null);
-  const [insightCards, setInsightCards] = useState([]);
+  const [telemetryDossier, setTelemetryDossier] = useState(() => {
+    try {
+      const saved = localStorage.getItem('ch_latest_audit');
+      return saved ? JSON.parse(saved).telemetryDossier || null : null;
+    } catch {
+      return null;
+    }
+  });
+  const [styleProfile, setStyleProfile] = useState(() => {
+    try {
+      const saved = localStorage.getItem('ch_latest_audit');
+      return saved ? JSON.parse(saved).styleProfile || null : null;
+    } catch {
+      return null;
+    }
+  });
+  const [insightCards, setInsightCards] = useState(() => {
+    try {
+      const saved = localStorage.getItem('ch_latest_audit');
+      return saved ? JSON.parse(saved).insightCards || [] : [];
+    } catch {
+      return [];
+    }
+  });
   const [insightError, setInsightError] = useState('');
   const [batchScanStatus, setBatchScanStatus] = useState('');
   const [loadingLongTerm, setLoadingLongTerm] = useState(false);
@@ -723,6 +798,7 @@ export default function App() {
     }
   };
 
+  // Persist library + compact Stockfish/AI game analyses to localStorage
   useEffect(() => {
     try {
       const compact = games.slice(0, 400).map((g) => ({
@@ -730,6 +806,7 @@ export default function App() {
         endTime: g.endTime,
         timeClass: g.timeClass,
         pgn: g.pgn,
+        savedAnalysis: serializeGameAnalysis(g),
       }));
       localStorage.setItem('ch_games_library', JSON.stringify(compact));
     } catch (e) {
@@ -753,16 +830,17 @@ export default function App() {
         const batch = writeBatch(db);
         for (const g of slice) {
           const ref = doc(db, 'users', currentUser.uid, 'games', g.id);
-          batch.set(
-            ref,
-            {
-              uniqueKey: g.uniqueKey,
-              endTime: g.endTime || 0,
-              timeClass: g.timeClass || '',
-              pgn: g.pgn,
-            },
-            { merge: true }
-          );
+          const payload = {
+            uniqueKey: g.uniqueKey,
+            endTime: g.endTime || 0,
+            timeClass: g.timeClass || '',
+            pgn: g.pgn,
+          };
+          const serialized = serializeGameAnalysis(g);
+          if (serialized) {
+            payload.savedAnalysis = serialized;
+          }
+          batch.set(ref, payload, { merge: true });
         }
         await batch.commit();
       }
@@ -770,6 +848,52 @@ export default function App() {
     } catch (err) {
       console.warn('Firestore save warning:', err);
       setCloudStatus('Local Only');
+    }
+  };
+
+  const saveSingleGameAnalysisToFirestore = async (currentUser, analyzedGame) => {
+    if (!currentUser || !analyzedGame) return;
+    try {
+      const serialized = serializeGameAnalysis(analyzedGame);
+      if (!serialized) return;
+      const ref = doc(db, 'users', currentUser.uid, 'games', analyzedGame.id);
+      await setDoc(
+        ref,
+        {
+          uniqueKey: analyzedGame.uniqueKey,
+          endTime: analyzedGame.endTime || 0,
+          timeClass: analyzedGame.timeClass || '',
+          pgn: analyzedGame.pgn,
+          savedAnalysis: serialized,
+        },
+        { merge: true }
+      );
+      setCloudStatus('Firestore Synced');
+    } catch (err) {
+      console.warn('Could not persist game analysis to Firestore:', err);
+    }
+  };
+
+  const saveMultiGameAuditToStorage = async (currentUser, auditPayload) => {
+    try {
+      localStorage.setItem('ch_latest_audit', JSON.stringify(auditPayload));
+    } catch (e) {
+      console.warn('Local audit save warning:', e);
+    }
+    if (!currentUser) return;
+    try {
+      const auditRef = doc(db, 'users', currentUser.uid, 'audits', 'latest');
+      await setDoc(
+        auditRef,
+        {
+          ...auditPayload,
+          updatedAt: Date.now(),
+        },
+        { merge: true }
+      );
+      setCloudStatus('Firestore Synced');
+    } catch (err) {
+      console.warn('Could not persist multi-game audit to Firestore:', err);
     }
   };
 
@@ -796,6 +920,28 @@ export default function App() {
             }
           }
 
+          // Load persisted multi-game audit if present in Firestore
+          try {
+            const auditRef = doc(db, 'users', currentUser.uid, 'audits', 'latest');
+            const auditSnap = await getDoc(auditRef);
+            if (auditSnap.exists()) {
+              const aData = auditSnap.data();
+              if (aData.telemetryDossier) setTelemetryDossier(aData.telemetryDossier);
+              if (aData.styleProfile) setStyleProfile(aData.styleProfile);
+              if (Array.isArray(aData.insightCards)) setInsightCards(aData.insightCards);
+              localStorage.setItem(
+                'ch_latest_audit',
+                JSON.stringify({
+                  telemetryDossier: aData.telemetryDossier || null,
+                  styleProfile: aData.styleProfile || null,
+                  insightCards: aData.insightCards || [],
+                })
+              );
+            }
+          } catch (auditErr) {
+            console.warn('Could not restore cloud audit:', auditErr);
+          }
+
           const gamesColRef = collection(db, 'users', currentUser.uid, 'games');
           const gamesSnap = await getDocs(gamesColRef);
           const cloudGames = [];
@@ -807,6 +953,7 @@ export default function App() {
                   url: d.uniqueKey || docSnap.id,
                   end_time: d.endTime || 0,
                   time_class: d.timeClass || '',
+                  savedAnalysis: d.savedAnalysis || null,
                 })
               );
             }
@@ -815,7 +962,15 @@ export default function App() {
           let mergedGames = [...games];
           if (cloudGames.length > 0) {
             const byKey = new Map();
-            [...cloudGames, ...mergedGames].forEach((g) => byKey.set(g.uniqueKey, g));
+            mergedGames.forEach((g) => byKey.set(g.uniqueKey, g));
+            cloudGames.forEach((cg) => {
+              const existing = byKey.get(cg.uniqueKey);
+              if (!existing) {
+                byKey.set(cg.uniqueKey, cg);
+              } else if (!existing.analyzed && cg.analyzed) {
+                byKey.set(cg.uniqueKey, cg);
+              }
+            });
             mergedGames = Array.from(byKey.values()).sort(
               (a, b) => (b.endTime || 0) - (a.endTime || 0)
             );
@@ -1123,7 +1278,6 @@ export default function App() {
       const evalDrop = Math.round((playerBefore - playerAfter) * 100) / 100;
       const fullMoveNum = Math.ceil(i / 2);
 
-      // Attach the engine's best alternative from the position right before this move
       curr.alternativeBest = prev.bestMove || null;
       curr.evalBeforeMove = prev.eval;
       curr.evalAfterMove = curr.eval;
@@ -1193,7 +1347,6 @@ export default function App() {
     setAnalyzingProgress(null);
     setGeneratingNarrative(true);
 
-    // Pick top 6 most impactful moments across the match (prioritizing user's moves + major swings)
     const rankedMoments = [...keyMoments]
       .sort((a, b) => {
         const userBoostA = a.isUserMove ? 0.8 : 0;
@@ -1328,29 +1481,31 @@ Return ONLY valid JSON matching this exact structure:
       setGeneratingNarrative(false);
     }
 
+    const updatedGameObject = {
+      ...activeGame,
+      frames: updatedFrames,
+      analyzed: true,
+      engineUsed: engineLabel,
+      blunders,
+      mistakes,
+      inaccuracies,
+      greatMoves,
+      userAccuracy,
+      gameReviewReport: generatedReport,
+    };
+
     setGames((prev) =>
-      prev.map((g) =>
-        g.id === activeGame.id
-          ? {
-              ...g,
-              frames: updatedFrames,
-              analyzed: true,
-              engineUsed: engineLabel,
-              blunders,
-              mistakes,
-              inaccuracies,
-              greatMoves,
-              userAccuracy,
-              gameReviewReport: generatedReport,
-            }
-          : g
-      )
+      prev.map((g) => (g.id === activeGame.id ? updatedGameObject : g))
     );
+
+    if (user) {
+      saveSingleGameAnalysisToFirestore(user, updatedGameObject);
+    }
 
     if (generatedReport.turningPoints?.length > 0) {
       jumpToGameHighlight(generatedReport.turningPoints[0], 0);
     }
-    notify(`Full Game Review complete (${userAccuracy}% accuracy)!`);
+    notify(`Full Game Review saved (${userAccuracy}% accuracy)!`);
   };
 
   const jumpToGameHighlight = (tp, idx) => {
@@ -1412,10 +1567,11 @@ Explain in 3 concise, plain-English bullet points: (1) what ${currentFrame.san} 
   };
 
   // ==========================================================================
-  // MULTI-GAME STOCKFISH TELEMETRY AGGREGATOR (15 / 20 / 30 GAMES)
+  // MULTI-GAME STOCKFISH TELEMETRY AGGREGATOR (Reuses Saved Evaluations!)
   // ==========================================================================
   const buildStockfishTelemetryDossier = async (targetGames) => {
-    const sfWorker = await createStockfishWorker();
+    const needsFreshRun = targetGames.some((g) => !g.analyzed || !g.frames?.length);
+    const sfWorker = needsFreshRun ? await createStockfishWorker() : null;
     const playerLower = (savedChessComUser || '').toLowerCase();
 
     const openingStats = {};
@@ -1431,14 +1587,24 @@ Explain in 3 concise, plain-English bullet points: (1) what ${currentFrame.san} 
     let totalCapturesOrChecks = 0;
     let totalUserMoves = 0;
     let totalGameLengthMoves = 0;
+    let reusedCount = 0;
 
     try {
       for (let gIdx = 0; gIdx < targetGames.length; gIdx++) {
         const game = targetGames[gIdx];
         totalGameLengthMoves += Math.ceil((game.frames.length - 1) / 2);
-        setBatchScanStatus(
-          `Stockfish evaluating game ${gIdx + 1}/${targetGames.length} (${game.opening})…`
-        );
+
+        const hasSavedEvals = Boolean(game.analyzed && game.frames?.length > 1);
+        if (hasSavedEvals) {
+          reusedCount += 1;
+          setBatchScanStatus(
+            `Reusing saved analysis for game ${gIdx + 1}/${targetGames.length} (${game.opening})…`
+          );
+        } else {
+          setBatchScanStatus(
+            `Stockfish evaluating game ${gIdx + 1}/${targetGames.length} (${game.opening})…`
+          );
+        }
 
         const userIsBlack =
           playerLower && game.black.toLowerCase() === playerLower;
@@ -1469,21 +1635,33 @@ Explain in 3 concise, plain-English bullet points: (1) what ${currentFrame.san} 
         const maxPly = Math.min(game.frames.length - 1, 50);
         const evals = new Array(maxPly + 1);
 
-        for (let ply = 0; ply <= maxPly; ply++) {
-          const frame = game.frames[ply];
-          const isWhiteToMove = ply % 2 === 0;
-          if (sfWorker) {
-            const res = await evaluatePositionWithStockfish(sfWorker, frame.fen, isWhiteToMove, 8);
+        if (hasSavedEvals) {
+          for (let ply = 0; ply <= maxPly; ply++) {
+            const frame = game.frames[ply];
             evals[ply] = {
-              evalWhite: res.evalWhite,
-              bestMoveUci: res.bestMoveUci,
+              evalWhite: typeof frame.eval === 'number' ? frame.eval : 0,
+              bestMoveUci: frame.bestMove
+                ? `${frame.bestMove.from}${frame.bestMove.to}`
+                : null,
             };
-          } else {
-            const hBest = findSuggestedBestMoveHeuristic(frame.board, isWhiteToMove);
-            evals[ply] = {
-              evalWhite: frame.eval,
-              bestMoveUci: hBest ? `${hBest.from}${hBest.to}` : null,
-            };
+          }
+        } else {
+          for (let ply = 0; ply <= maxPly; ply++) {
+            const frame = game.frames[ply];
+            const isWhiteToMove = ply % 2 === 0;
+            if (sfWorker) {
+              const res = await evaluatePositionWithStockfish(sfWorker, frame.fen, isWhiteToMove, 8);
+              evals[ply] = {
+                evalWhite: res.evalWhite,
+                bestMoveUci: res.bestMoveUci,
+              };
+            } else {
+              const hBest = findSuggestedBestMoveHeuristic(frame.board, isWhiteToMove);
+              evals[ply] = {
+                evalWhite: frame.eval,
+                bestMoveUci: hBest ? `${hBest.from}${hBest.to}` : null,
+              };
+            }
           }
         }
 
@@ -1585,6 +1763,7 @@ Explain in 3 concise, plain-English bullet points: (1) what ${currentFrame.san} 
 
     return {
       gamesAnalyzed: targetGames.length,
+      reusedSavedAnalyses: reusedCount,
       player: savedChessComUser || 'User',
       styleTelemetry: {
         avgGameLengthMoves: Math.round(totalGameLengthMoves / Math.max(1, targetGames.length)),
@@ -1722,7 +1901,18 @@ EXACT JSON SCHEMA:
 
       setStyleProfile(parsedAudit.styleProfile);
       setInsightCards(parsedAudit.blunderCards);
-      notify(`Audit complete: style profile + ${parsedAudit.blunderCards.length} board cards ready.`);
+
+      await saveMultiGameAuditToStorage(user, {
+        telemetryDossier: dossier,
+        styleProfile: parsedAudit.styleProfile,
+        insightCards: parsedAudit.blunderCards,
+      });
+
+      const reuseMsg =
+        dossier.reusedSavedAnalyses > 0
+          ? ` (reused ${dossier.reusedSavedAnalyses} saved game scans)`
+          : '';
+      notify(`Audit saved${reuseMsg}: style profile + ${parsedAudit.blunderCards.length} board cards ready.`);
     } catch (err) {
       console.error('Structured audit failed:', err);
       setInsightError(
@@ -1856,7 +2046,6 @@ EXACT JSON SCHEMA:
   const prevFrameForArrows =
     activeGame && currentPly > 0 ? activeGame.frames[currentPly - 1] : null;
 
-  // Green Arrow = Stockfish Best Move (either from clicked Highlight/Card or previous position's top engine move)
   const greenFromSq =
     inspectedCard?.bestFrom ||
     prevFrameForArrows?.bestMove?.from ||
@@ -1870,7 +2059,6 @@ EXACT JSON SCHEMA:
   const greenArrowStart = greenFromSq ? getSquareCenterPct(greenFromSq) : null;
   const greenArrowEnd = greenToSq ? getSquareCenterPct(greenToSq) : null;
 
-  // Red Arrow = User's Bad Move (from clicked Highlight/Card or flagged blunder/mistake/inaccuracy frame)
   const isErrorTag = ['blunder', 'mistake', 'inaccuracy'].includes(currentFrame?.tag || '');
   const redFromSq =
     inspectedCard?.badFrom || (isErrorTag ? currentFrame.from : '');
@@ -2113,8 +2301,15 @@ EXACT JSON SCHEMA:
                       </span>
                     </div>
                     <div className="text-xs text-[#9E9388] truncate mb-1">vs. {g.black}</div>
-                    <div className="text-[10px] text-[#6BB584] truncate font-medium">
-                      {g.opening} · {g.date}
+                    <div className="flex items-center justify-between text-[10px]">
+                      <span className="text-[#6BB584] truncate font-medium">
+                        {g.opening} · {g.date}
+                      </span>
+                      {g.analyzed && (
+                        <span className="text-[#E6A15C] font-mono font-semibold shrink-0 ml-1">
+                          {g.userAccuracy}%
+                        </span>
+                      )}
                     </div>
                   </button>
                 );
@@ -2213,7 +2408,7 @@ EXACT JSON SCHEMA:
                       <span>{g.date}</span>
                       {g.analyzed ? (
                         <span className="text-[#6BB584] font-semibold">
-                          {g.userAccuracy}% Acc · {g.blunders}B
+                          ✓ {g.userAccuracy}% · {g.blunders}B
                         </span>
                       ) : (
                         <span>{Math.floor((g.frames.length - 1) / 2)}m</span>
@@ -2399,7 +2594,7 @@ EXACT JSON SCHEMA:
               </button>
             </div>
 
-            {/* CLICKABLE EVALUATION CURVE (Chess.com-style Advantage Timeline) */}
+            {/* CLICKABLE EVALUATION CURVE */}
             {activeGame && activeGame.frames.length > 2 && (
               <div className="w-full max-w-[460px] mt-1 bg-[#1D1916] border border-[#302923] rounded-xl p-2.5">
                 <div className="flex items-center justify-between text-[10px] font-mono text-[#9E9388] mb-1">
@@ -2422,7 +2617,6 @@ EXACT JSON SCHEMA:
                     setCurrentPly(targetPly);
                   }}
                 >
-                  {/* Midline (0.0 equal) */}
                   <line
                     x1="0"
                     y1="20"
@@ -2431,7 +2625,6 @@ EXACT JSON SCHEMA:
                     stroke="#362E28"
                     strokeWidth="0.4"
                   />
-                  {/* White Advantage Area Fill */}
                   <polygon
                     fill="#6BB584"
                     fillOpacity="0.32"
@@ -2445,7 +2638,6 @@ EXACT JSON SCHEMA:
                       `${activeGame.frames.length - 1},20`,
                     ].join(' ')}
                   />
-                  {/* Evaluation Polyline */}
                   <polyline
                     fill="none"
                     stroke="#E6DFD6"
@@ -2458,7 +2650,6 @@ EXACT JSON SCHEMA:
                       })
                       .join(' ')}
                   />
-                  {/* Current Move Scrubber Bar */}
                   <line
                     x1={currentPly}
                     y1="0"
@@ -2546,7 +2737,6 @@ EXACT JSON SCHEMA:
 
           {/* RIGHT COLUMN: MATCH BREAKDOWN NARRATIVE, HIGHLIGHTS & MOVE SHEET (4 cols) */}
           <section className="lg:col-span-4 flex flex-col gap-4 lg:max-h-[85vh] overflow-y-auto pr-0.5">
-            {/* CHESS.COM-STYLE MATCH BREAKDOWN & HIGHLIGHT WALKTHROUGH */}
             <div className="bg-[#1D1916] border border-[#302923] rounded-2xl p-4 flex flex-col gap-3">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5 text-[#6BB584]">
@@ -2600,7 +2790,7 @@ EXACT JSON SCHEMA:
                         {activeGame.gameReviewReport.headline}
                       </div>
                       <span className="text-[10px] font-mono uppercase tracking-wider px-2 py-0.5 rounded bg-[#16241B] text-[#6BB584] shrink-0">
-                        Game Summary
+                        Saved Review
                       </span>
                     </div>
                     <div className="space-y-2.5">
@@ -2664,7 +2854,7 @@ EXACT JSON SCHEMA:
                 </div>
               ) : (
                 <div className="bg-[#141210] border border-[#2C2520] rounded-xl p-3.5 text-xs text-[#9E9388] leading-6">
-                  Tap <strong>"Full Game Review"</strong> below the board to run a complete Stockfish evaluation curve across this match and get an AI highlight-by-highlight narrative of your best moves, mistakes, and blunders.
+                  Tap <strong>"Full Game Review"</strong> below the board to run a complete Stockfish evaluation curve across this match and get a saved AI highlight-by-highlight narrative of your best moves, mistakes, and blunders.
                 </div>
               )}
             </div>
@@ -2763,7 +2953,7 @@ EXACT JSON SCHEMA:
                   {Math.min(games.length, auditSampleSize)}-Game Stockfish Telemetry &amp; Blunder Cards
                 </h2>
                 <p className="text-xs text-[#9E9388] mt-1">
-                  Aggregates Stockfish evaluations across your last {Math.min(games.length, auditSampleSize)} games into an overall style profile, strengths/weaknesses, and interactive board cards.
+                  Aggregates Stockfish evaluations across your last {Math.min(games.length, auditSampleSize)} games (reusing any already-reviewed games instantly).
                 </p>
               </div>
 
@@ -2819,7 +3009,7 @@ EXACT JSON SCHEMA:
               <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[#2E2722] pb-4">
                 <div>
                   <span className="text-[10px] font-mono uppercase tracking-wider px-2.5 py-0.5 rounded bg-[#16241B] border border-[#2A4735] text-[#6BB584] font-semibold">
-                    AI Coach: Overall Game Style &amp; Diagnosis
+                    AI Coach: Saved Game Style &amp; Diagnosis
                   </span>
                   <h3 className="font-serif text-xl font-bold text-[#F3EFEA] mt-2">
                     {styleProfile.archetype}
@@ -3098,7 +3288,8 @@ EXACT JSON SCHEMA:
                       setGames([]);
                       setSelectedGameId('');
                       localStorage.removeItem('ch_games_library');
-                      notify('Local game cache cleared.');
+                      localStorage.removeItem('ch_latest_audit');
+                      notify('Local game & audit cache cleared.');
                     }}
                     className="text-[11px] text-[#F27D74] hover:underline flex items-center gap-1 cursor-pointer"
                   >
