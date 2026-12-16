@@ -1671,8 +1671,6 @@ Explain in 3 concise, plain-English bullet points: (1) what ${currentFrame.san} 
           game.analyzed = true;
           game.engineUsed = sfWorker ? 'Stockfish 10 WASM' : 'Material Heuristic';
         }
-          }
-        }
 
         let hadWinningAdvantage = false;
         for (let ply = 1; ply <= maxPly; ply++) {
