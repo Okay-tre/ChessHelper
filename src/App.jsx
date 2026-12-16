@@ -1,4 +1,3 @@
-
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { initializeApp } from 'firebase/app';
 import {
@@ -1655,13 +1654,23 @@ Explain in 3 concise, plain-English bullet points: (1) what ${currentFrame.san} 
                 evalWhite: res.evalWhite,
                 bestMoveUci: res.bestMoveUci,
               };
+              frame.eval = res.evalWhite;
+              frame.mate = res.mate;
+              frame.bestMove = res.bestMoveUci
+                ? uciToReadableMove(frame.board, res.bestMoveUci)
+                : null;
             } else {
               const hBest = findSuggestedBestMoveHeuristic(frame.board, isWhiteToMove);
               evals[ply] = {
                 evalWhite: frame.eval,
                 bestMoveUci: hBest ? `${hBest.from}${hBest.to}` : null,
               };
+              frame.bestMove = hBest;
             }
+          }
+          game.analyzed = true;
+          game.engineUsed = sfWorker ? 'Stockfish 10 WASM' : 'Material Heuristic';
+        }
           }
         }
 
@@ -1761,6 +1770,15 @@ Explain in 3 concise, plain-English bullet points: (1) what ${currentFrame.san} 
       majorBlunders: data.blunders,
     }));
 
+    const newlyScannedGames = targetGames.filter((g) => g.analyzed);
+    if (newlyScannedGames.length > 0) {
+      const updatedMap = new Map(newlyScannedGames.map((ng) => [ng.id, ng]));
+      setGames((prev) => prev.map((g) => updatedMap.get(g.id) || g));
+      if (user) {
+        await saveGamesToFirestore(user, newlyScannedGames);
+      }
+    }
+
     return {
       gamesAnalyzed: targetGames.length,
       reusedSavedAnalyses: reusedCount,
@@ -1777,6 +1795,46 @@ Explain in 3 concise, plain-English bullet points: (1) what ${currentFrame.san} 
     };
   };
 
+  function repairMalformattedJson(raw) {
+    let cleaned = raw.trim();
+    let inString = false;
+    let escaped = false;
+    let out = '';
+
+    for (let i = 0; i < cleaned.length; i++) {
+      const ch = cleaned[i];
+      if (escaped) {
+        out += ch;
+        escaped = false;
+        continue;
+      }
+      if (ch === '\\') {
+        out += ch;
+        escaped = true;
+        continue;
+      }
+      if (ch === '"') {
+        inString = !inString;
+        out += ch;
+        continue;
+      }
+      if (inString && (ch === '\n' || ch === '\r')) {
+        out += ' ';
+        continue;
+      }
+      out += ch;
+    }
+
+    // Fix accidental unescaped double quotes inside string values followed by a word/punctuation rather than , : } ]
+    out = out.replace(/"([^"]*?)"([A-Za-z0-9_]+)"/g, '"$1 $2"');
+    // Fix missing comma between array elements `}{` or `"..."\s*"...":`
+    out = out.replace(/\}\s*\{/g, '},{');
+    out = out.replace(/"\s*\n\s*"/g, '",\n"');
+    // Remove trailing commas before `]` or `}`
+    out = out.replace(/,\s*([\]}])/g, '$1');
+    return out;
+  }
+
   function parseAuditJsonSafely(rawText) {
     if (!rawText || typeof rawText !== 'string') {
       throw new Error('Empty response from AI coach.');
@@ -1789,9 +1847,7 @@ Explain in 3 concise, plain-English bullet points: (1) what ${currentFrame.san} 
     const firstBrace = stripped.indexOf('{');
     const lastBrace = stripped.lastIndexOf('}');
     if (firstBrace !== -1 && lastBrace > firstBrace) {
-      const objSlice = stripped
-        .slice(firstBrace, lastBrace + 1)
-        .replace(/,\s*([\]}])/g, '$1');
+      const objSlice = repairMalformattedJson(stripped.slice(firstBrace, lastBrace + 1));
       const parsedObj = JSON.parse(objSlice);
       if (parsedObj && Array.isArray(parsedObj.blunderCards)) {
         return {
@@ -1804,9 +1860,7 @@ Explain in 3 concise, plain-English bullet points: (1) what ${currentFrame.san} 
     const startIdx = stripped.indexOf('[');
     const endIdx = stripped.lastIndexOf(']');
     if (startIdx !== -1 && endIdx > startIdx) {
-      const arrSlice = stripped
-        .slice(startIdx, endIdx + 1)
-        .replace(/,\s*([\]}])/g, '$1');
+      const arrSlice = repairMalformattedJson(stripped.slice(startIdx, endIdx + 1));
       return {
         styleProfile: null,
         blunderCards: JSON.parse(arrSlice),
