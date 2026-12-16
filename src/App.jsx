@@ -3183,7 +3183,3 @@ EXACT JSON SCHEMA:
     </div>
   );
 }
-```
-
-I have updated `src/App.jsx` with the full Chess.com-style **Full Game Review**—including an interactive **Evaluation Curve Graph**, **Accuracy %**, move badges (`!!`, `!`, `?!`, `?`, `??`), and a **Highlight-by-Highlight AI Coach Narrative** that steps through the defining moments of your match with Red & Green arrows on the board.
-```
