@@ -1,4 +1,3 @@
-```react
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { initializeApp } from 'firebase/app';
 import {
@@ -391,7 +390,7 @@ function findSuggestedBestMoveHeuristic(board, isWhiteTurn) {
               bestMove = {
                 from: coordsToSq(r, c),
                 to: coordsToSq(tr, tc),
-                san: `${prefix}${isCap ? 'x' : ''}${coordsToSq(tr, tc)}`,
+                san: prefix + (isCap ? 'x' : '') + coordsToSq(tr, tc),
                 evalAfter: ev,
               };
             }
