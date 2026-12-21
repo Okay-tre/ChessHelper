@@ -1922,9 +1922,7 @@ ${JSON.stringify(dossier, null, 2)}
 
 TASK:
 Return ONLY a single raw JSON object starting with { and ending with }. No markdown fences, no intro text.
-It must contain TWO top-level keys:
-1. "styleProfile": a thorough, data-backed coaching diagnosis of their overall playing style, concrete strengths, weaknesses, and actionable improvement tips based on forcingMoveRatePct, phaseBreakdown CP loss, openingLeakRates, and winningAdvantageConversion.
-2. "blunderCards": 3 to 6 clickable cards for their worst blunders, missed winning tactics, or opening leaks.
+It must contain a "styleProfile" object providing a thorough, data-backed coaching diagnosis of their overall playing style, strengths, weaknesses, actionable improvement tips, and a deep phase-by-phase dissection (Opening, Middlegame, Endgame) based on forcingMoveRatePct, phaseBreakdown CP loss, openingLeakRates, and winningAdvantageConversion.
 
 EXACT JSON SCHEMA:
 {
@@ -1947,56 +1945,42 @@ EXACT JSON SCHEMA:
     "pillars": [
       {
         "label": "Opening & Structure",
-        "finding": "2 concrete sentences citing their actual opening choices and early CP loss behavior."
+        "finding": "2 concrete sentences citing their actual opening choices (White and Black) and early CP loss behavior.",
+        "focusArea": "1-2 sentences detailing exactly what to study or look at in their opening phase."
       },
       {
         "label": "Middlegame & Calculation",
-        "finding": "2 concrete sentences analyzing their forcing move rate, tactical alertness, and blunder triggers."
+        "finding": "2 concrete sentences analyzing their forcing move rate, tactical alertness, and blunder triggers.",
+        "focusArea": "1-2 sentences detailing exactly what to look at during middlegame calculation."
       },
       {
         "label": "Advantage Conversion & Endgame",
-        "finding": "2 concrete sentences analyzing how well they close out winning positions and their late-game accuracy."
+        "finding": "2 concrete sentences analyzing how well they close out winning positions and their late-game accuracy.",
+        "focusArea": "1-2 sentences detailing exactly what to look at in endgames and conversion."
       }
     ],
     "primaryLeak": "1 direct sentence naming the single highest-impact habit costing them rating points right now."
   },
-  "blunderCards": [
-    {
-      "title": "Short specific mistake summary",
-      "category": "Opening Leak | Worst Blunder | Missed Winning Tactic",
-      "opening": "Opening name",
-      "evalSwing": "+1.5 to -3.2",
-      "gameId": "Exact gameId from telemetry",
-      "ply": 12,
-      "fen": "Exact fenBeforeMove from telemetry",
-      "badMove": "badMoveSan played",
-      "badMoveFrom": "badMoveFrom square (e.g. e6)",
-      "badMoveTo": "badMoveTo square (e.g. e5)",
-      "bestMove": "Stockfish recommended move (e.g. Nf6 or g8->f6)",
-      "bestMoveFrom": "bestMoveFrom square (e.g. g8)",
-      "bestMoveTo": "bestMoveTo square (e.g. f6)",
-      "explanation": "2-sentence concrete explanation of why the move lost evaluation and how the opponent punishes it."
-    }
-  ]
+  "blunderCards": []
 }`;
 
       const rawReply = await callCoachAI(prompt, true);
       const parsedAudit = parseAuditJsonSafely(rawReply);
 
       setStyleProfile(parsedAudit.styleProfile);
-      setInsightCards(parsedAudit.blunderCards);
+      setInsightCards([]);
 
       await saveMultiGameAuditToStorage(user, {
         telemetryDossier: dossier,
         styleProfile: parsedAudit.styleProfile,
-        insightCards: parsedAudit.blunderCards,
+        insightCards: [],
       });
 
       const reuseMsg =
         dossier.reusedSavedAnalyses > 0
           ? ` (reused ${dossier.reusedSavedAnalyses} saved game scans)`
           : '';
-      notify(`Audit saved${reuseMsg}: style profile + ${parsedAudit.blunderCards.length} board cards ready.`);
+      notify(`Audit saved${reuseMsg}: style profile & opening breakdown ready.`);
     } catch (err) {
       console.error('Structured audit failed:', err);
       setInsightError(
@@ -3044,7 +3028,7 @@ EXACT JSON SCHEMA:
       )}
 
       {/* ==================================================================== */}
-      {/* VIEW 2: MULTI-GAME STOCKFISH TELEMETRY AGGREGATOR                    */}
+          {/* VIEW 2: MULTI-GAME STOCKFISH TELEMETRY AGGREGATOR                    */}
       {/* ==================================================================== */}
       {games.length > 0 && activeTab === 'insights' && (
         <main className="flex-1 max-w-5xl w-full mx-auto p-4 sm:p-6 space-y-5 sm:space-y-6">
@@ -3052,7 +3036,7 @@ EXACT JSON SCHEMA:
             <div className="flex flex-wrap items-center justify-between gap-4">
               <div>
                 <h2 className="font-serif text-xl sm:text-2xl font-bold text-[#F3EFEA]">
-                  {Math.min(games.length, auditSampleSize)}-Game Stockfish Telemetry &amp; Blunder Cards
+                  {Math.min(games.length, auditSampleSize)}-Game Opening &amp; Phase Dissection
                 </h2>
                 <p className="text-xs text-[#9E9388] mt-1">
                   Aggregates Stockfish evaluations across your last {Math.min(games.length, auditSampleSize)} games (reusing any already-reviewed games instantly).
@@ -3199,19 +3183,42 @@ EXACT JSON SCHEMA:
 
               {Array.isArray(styleProfile.pillars) && styleProfile.pillars.length > 0 && (
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                  {styleProfile.pillars.map((pillar, i) => (
-                    <div
-                      key={i}
-                      className="bg-[#141210] border border-[#2E2722] rounded-xl p-4"
-                    >
-                      <div className="text-xs font-mono font-bold text-[#6BB584] uppercase tracking-wide mb-1.5">
-                        {pillar.label}
+                  {styleProfile.pillars.map((pillar, i) => {
+                    const phaseStats = telemetryDossier?.styleTelemetry?.phaseBreakdown?.[i];
+                    return (
+                      <div
+                        key={i}
+                        className="bg-[#141210] border border-[#2E2722] rounded-xl p-4 flex flex-col justify-between gap-3"
+                      >
+                        <div>
+                          <div className="flex items-center justify-between gap-2 mb-2">
+                            <div className="text-xs font-mono font-bold text-[#6BB584] uppercase tracking-wide">
+                              {pillar.label}
+                            </div>
+                            {phaseStats && (
+                              <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-[#241F1B] border border-[#383029] text-[#E6A15C]">
+                                {phaseStats.avgCpLoss} cp · {phaseStats.majorBlunders}B
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[13px] text-[#D8CFC6] leading-6">
+                            {pillar.finding}
+                          </p>
+                        </div>
+
+                        {pillar.focusArea && (
+                          <div className="pt-2.5 border-t border-[#26201C]">
+                            <div className="text-[10px] font-mono uppercase tracking-wider text-[#E6A15C] font-bold mb-1">
+                              What To Look At
+                            </div>
+                            <p className="text-xs text-[#F3EFEA] leading-5">
+                              {pillar.focusArea}
+                            </p>
+                          </div>
+                        )}
                       </div>
-                      <p className="text-[13px] text-[#D8CFC6] leading-6">
-                        {pillar.finding}
-                      </p>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
 
@@ -3227,109 +3234,84 @@ EXACT JSON SCHEMA:
             </div>
           )}
 
-          {/* OPENING LEAK RATE TABLE */}
-          {telemetryDossier?.openingLeakRates?.length > 0 && (
-            <div className="bg-[#1D1916] border border-[#302923] rounded-2xl p-5 sm:p-6 shadow-lg">
-              <h3 className="font-serif text-lg font-bold text-[#F3EFEA] mb-1">
-                Opening Leak Rate (First 10 Moves)
-              </h3>
-              <p className="text-xs text-[#9E9388] mb-4">
-                Calculated directly by Stockfish across your last {telemetryDossier.gamesAnalyzed} games.
-              </p>
+          {/* MOST USED OPENINGS: WHITE VS BLACK */}
+          {telemetryDossier?.openingLeakRates?.length > 0 && (() => {
+            const whiteOpenings = [...telemetryDossier.openingLeakRates]
+              .filter((r) => r.color === 'White')
+              .sort((a, b) => b.gamesPlayed - a.gamesPlayed)
+              .slice(0, 5);
+            const blackOpenings = [...telemetryDossier.openingLeakRates]
+              .filter((r) => r.color === 'Black')
+              .sort((a, b) => b.gamesPlayed - a.gamesPlayed)
+              .slice(0, 5);
 
-              <div className="overflow-x-auto">
-                <table className="w-full text-left border-collapse text-xs">
-                  <thead>
-                    <tr className="border-b border-[#302923] text-[#8E8378] font-mono text-[11px]">
-                      <th className="py-2 pr-4">Opening</th>
-                      <th className="py-2 px-3">Color</th>
-                      <th className="py-2 px-3">Record</th>
-                      <th className="py-2 px-3">Win %</th>
-                      <th className="py-2 pl-3">Avg CP Loss (1–10)</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[#28221D]">
-                    {telemetryDossier.openingLeakRates.map((row, idx) => (
-                      <tr key={idx} className="hover:bg-[#241F1B]">
-                        <td className="py-2.5 pr-4 font-semibold text-[#F3EFEA]">
+            const renderList = (rows) =>
+              rows.length === 0 ? (
+                <p className="text-xs text-[#8E8378] italic">No games recorded for this color.</p>
+              ) : (
+                <div className="space-y-2">
+                  {rows.map((row, idx) => (
+                    <div
+                      key={idx}
+                      className="flex items-center justify-between gap-3 bg-[#141210] border border-[#2A241F] rounded-xl px-3.5 py-2.5"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-[#F3EFEA] truncate">
                           {row.opening}
-                        </td>
-                        <td className="py-2.5 px-3 font-mono text-[#D8CFC6]">{row.color}</td>
-                        <td className="py-2.5 px-3 font-mono text-[#D8CFC6]">{row.winLossDraw}</td>
-                        <td className="py-2.5 px-3 font-mono text-[#D8CFC6]">{row.winRatePct}%</td>
-                        <td className="py-2.5 pl-3 font-mono">
-                          <span
-                            className={`px-2 py-0.5 rounded font-semibold ${
-                              row.avgCentipawnLossFirst10Moves >= 60
-                                ? 'bg-[#331816] text-[#F27D74]'
-                                : row.avgCentipawnLossFirst10Moves >= 35
-                                ? 'bg-[#332414] text-[#E6A15C]'
-                                : 'bg-[#16241B] text-[#6BB584]'
-                            }`}
-                          >
-                            {row.avgCentipawnLossFirst10Moves} cp
-                          </span>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          )}
-
-          {/* CLICKABLE STRUCTURED COACHING CARDS */}
-          {insightCards.length > 0 ? (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {insightCards.map((card, idx) => (
-                <button
-                  key={idx}
-                  onClick={() => handleInspectInsightCard(card)}
-                  className="text-left bg-[#1D1916] hover:bg-[#25201B] border border-[#302923] hover:border-[#4E8B63] rounded-2xl p-5 shadow-lg transition flex flex-col justify-between gap-4 cursor-pointer group"
-                >
-                  <div>
-                    <div className="flex items-center justify-between gap-2 mb-2">
-                      <span className="text-[10px] font-mono uppercase tracking-wider px-2 py-0.5 rounded bg-[#28221D] text-[#6BB584] font-semibold">
-                        {card.category || 'Blunder'} · {card.opening}
-                      </span>
-                      <span className="text-xs font-mono font-bold text-[#F27D74] bg-[#331816] px-2 py-0.5 rounded">
-                        {card.evalSwing}
+                        </div>
+                        <div className="text-[11px] font-mono text-[#9E9388] mt-0.5">
+                          {row.gamesPlayed} {row.gamesPlayed === 1 ? 'game' : 'games'} · {row.winLossDraw} ({row.winRatePct}% win)
+                        </div>
+                      </div>
+                      <span
+                        className={`text-[11px] font-mono px-2 py-0.5 rounded font-semibold shrink-0 ${
+                          row.avgCentipawnLossFirst10Moves >= 60
+                            ? 'bg-[#331816] text-[#F27D74]'
+                            : row.avgCentipawnLossFirst10Moves >= 35
+                            ? 'bg-[#332414] text-[#E6A15C]'
+                            : 'bg-[#16241B] text-[#6BB584]'
+                        }`}
+                      >
+                        {row.avgCentipawnLossFirst10Moves} cp
                       </span>
                     </div>
+                  ))}
+                </div>
+              );
 
-                    <h4 className="font-serif text-lg font-bold text-[#F3EFEA] mb-2">
-                      {card.title}
-                    </h4>
-
-                    <p className="text-[13px] text-[#D8CFC6] leading-6">
-                      {card.explanation}
-                    </p>
-                  </div>
-
-                  <div className="pt-3 border-t border-[#2E2722] flex items-center justify-between text-xs">
-                    <div className="font-mono flex items-center gap-3">
-                      <span className="text-[#F27D74] font-semibold">
-                        Played: {card.badMove}
-                      </span>
-                      <span className="text-[#6BB584] font-semibold">
-                        Best: {card.bestMove}
-                      </span>
-                    </div>
-
-                    <span className="inline-flex items-center gap-1 font-semibold text-[#E6A15C] group-hover:translate-x-0.5 transition">
-                      <span>Inspect on Board</span>
-                      <ArrowUpRight className="w-3.5 h-3.5" />
+            return (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div className="bg-[#1D1916] border border-[#302923] rounded-2xl p-5 shadow-lg">
+                  <div className="flex items-center justify-between mb-3">
+                    <h3 className="font-serif text-base font-bold text-[#F3EFEA]">
+                      Most Used Openings · White
+                    </h3>
+                    <span className="text-[10px] font-mono uppercase px-2 py-0.5 rounded bg-[#FAF7F2] text-[#181512] font-bold">
+                      White
                     </span>
                   </div>
-                </button>
-              ))}
-            </div>
-          ) : (
-            !loadingLongTerm && (
-              <div className="bg-[#1D1916] border border-[#302923] rounded-2xl p-8 text-center text-xs text-[#9E9388]">
-                Tap <strong>"Run Stockfish + AI Audit"</strong> above to evaluate your last {Math.min(games.length, auditSampleSize)} games with Stockfish and generate clickable blunder cards with Red &amp; Green board arrows.
+                  {renderList(whiteOpenings)}
+                </div>
+
+                <div className="bg-[#1D1916] border border-[#302923] rounded-2xl p-5 shadow-lg">
+                  <div className="flex items-center justify-between mb-3">
+                    <h3 className="font-serif text-base font-bold text-[#F3EFEA]">
+                      Most Used Openings · Black
+                    </h3>
+                    <span className="text-[10px] font-mono uppercase px-2 py-0.5 rounded bg-[#141210] border border-[#4A3F37] text-[#D8CFC6] font-bold">
+                      Black
+                    </span>
+                  </div>
+                  {renderList(blackOpenings)}
+                </div>
               </div>
-            )
+            );
+          })()}
+
+          {!styleProfile && !loadingLongTerm && (
+            <div className="bg-[#1D1916] border border-[#302923] rounded-2xl p-8 text-center text-xs text-[#9E9388]">
+              Tap <strong>"Run Stockfish + AI Audit"</strong> above to evaluate your last {Math.min(games.length, auditSampleSize)} games and see your most used White/Black openings plus a deeper Opening, Middlegame, and Endgame dissection.
+            </div>
           )}
         </main>
       )}
