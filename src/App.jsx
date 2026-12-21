@@ -663,261 +663,29 @@ function getGamePhase(ply, totalPlies) {
   return 'Middlegame';
 }
 
-// ============================================================================
-// MAIN APPLICATION COMPONENT
-// ============================================================================
-export default function App() {
-  // Firebase Auth State
-  const [user, setUser] = useState(null);
-  const [authLoading, setAuthLoading] = useState(true);
-  const [authError, setAuthError] = useState('');
+// Calibrated Chess.com-style Elo estimate using accuracy/ACPL + optional opponent rating anchor
+function estimateEloFromAccuracy(accuracyPct, anchorRating = null) {
+  const acc = Math.max(10, Math.min(99, Number(accuracyPct) || 50));
+  // Baseline empirical curve mapping accuracy (40-95%) to rating (~500-2400)
+  const rawEst = 400 + Math.pow(acc / 100, 2.2) * 2050;
+  let blended = rawEst;
+  if (anchorRating && Number.isFinite(anchorRating) && anchorRating > 100) {
+    // Anchor gently toward opponent/actual rating so short games stay realistic
+    blended = rawEst * 0.55 + anchorRating * 0.45;
+  }
+  return Math.max(100, Math.min(2800, Math.round(blended / 10) * 10));
+}
 
-  // Cloud & Local Sync State
-  const [savedChessComUser, setSavedChessComUser] = useState(
-    () => localStorage.getItem('ch_chesscom_user') || ''
-  );
-  const [usernameInput, setUsernameInput] = useState(
-    () => localStorage.getItem('ch_chesscom_user') || ''
-  );
-  const [loadingCloudLibrary, setLoadingCloudLibrary] = useState(false);
-  const [cloudStatus, setCloudStatus] = useState('Local');
-  const [syncingGames, setSyncingGames] = useState(false);
-  const [syncProgress, setSyncProgress] = useState('');
-
-  // Games Library (Restores cached PGNs + saved Stockfish/AI analyses)
-  const [games, setGames] = useState(() => {
-    try {
-      const saved = localStorage.getItem('ch_games_library');
-      if (saved) {
-        const rawList = JSON.parse(saved);
-        if (Array.isArray(rawList) && rawList.length > 0) {
-          return rawList.map((item, idx) =>
-            parseSinglePgn(item.pgn, idx, {
-              url: item.uniqueKey,
-              end_time: item.endTime,
-              time_class: item.timeClass,
-              savedAnalysis: item.savedAnalysis || null,
-            })
-          );
-        }
-      }
-    } catch (e) {
-      console.warn('Could not restore cached library:', e);
-    }
-    return [];
-  });
-
-  const [selectedGameId, setSelectedGameId] = useState('');
-  const [currentPly, setCurrentPly] = useState(0);
-  const [flipped, setFlipped] = useState(false);
-  const [gameFilter, setGameFilter] = useState('');
-
-  // Custom FEN override when user clicks a Coaching Insight Card
-  const [inspectedCard, setInspectedCard] = useState(null);
-
-  // Stockfish Analysis Progress
-  const [analyzingProgress, setAnalyzingProgress] = useState(null);
-  const [generatingNarrative, setGeneratingNarrative] = useState(false);
-  const [activeHighlightIdx, setActiveHighlightIdx] = useState(-1);
-
-  // Navigation & Modals
-  const [activeTab, setActiveTab] = useState('review');
-  const [showImportModal, setShowImportModal] = useState(false);
-  const [showSettingsModal, setShowSettingsModal] = useState(false);
-  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
-  const [installPromptEvent, setInstallPromptEvent] = useState(null);
-  const [bulkPgnInput, setBulkPgnInput] = useState('');
-
-  // Gemini & Worker Configuration
-  const [workerEndpoint, setWorkerEndpoint] = useState(
-    () => localStorage.getItem('ch_worker_url') || DEFAULT_WORKER_URL
-  );
-  const [directGeminiKey, setDirectGeminiKey] = useState(
-    () => localStorage.getItem('ch_gemini_key') || ''
-  );
-
-  // AI Coaching State (Restored from localStorage & Firestore on startup)
-  const [moveExplanation, setMoveExplanation] = useState('');
-  const [loadingMoveExplain, setLoadingMoveExplain] = useState(false);
-  const [telemetryDossier, setTelemetryDossier] = useState(() => {
-    try {
-      const saved = localStorage.getItem('ch_latest_audit');
-      return saved ? JSON.parse(saved).telemetryDossier || null : null;
-    } catch {
-      return null;
-    }
-  });
-  const [styleProfile, setStyleProfile] = useState(() => {
-    try {
-      const saved = localStorage.getItem('ch_latest_audit');
-      return saved ? JSON.parse(saved).styleProfile || null : null;
-    } catch {
-      return null;
-    }
-  });
-  const [insightCards, setInsightCards] = useState(() => {
-    try {
-      const saved = localStorage.getItem('ch_latest_audit');
-      return saved ? JSON.parse(saved).insightCards || [] : [];
-    } catch {
-      return [];
-    }
-  });
-  const [insightError, setInsightError] = useState('');
-  const [batchScanStatus, setBatchScanStatus] = useState('');
-  const [loadingLongTerm, setLoadingLongTerm] = useState(false);
-  const [auditSampleSize, setAuditSampleSize] = useState(20);
-  const [toast, setToast] = useState('');
-  const bootHydrationDone = useRef(false);
-
-  const notify = (msg) => {
-    setToast(msg);
-    setTimeout(() => setToast(''), 4000);
-  };
-
-  useEffect(() => {
-    const handleBeforeInstall = (e) => {
-      e.preventDefault();
-      setInstallPromptEvent(e);
-    };
-    window.addEventListener('beforeinstallprompt', handleBeforeInstall);
-    return () => window.removeEventListener('beforeinstallprompt', handleBeforeInstall);
-  }, []);
-
-  const handleInstallAndroidApp = async () => {
-    if (installPromptEvent) {
-      installPromptEvent.prompt();
-      const choice = await installPromptEvent.userChoice;
-      if (choice?.outcome === 'accepted') {
-        setInstallPromptEvent(null);
-        notify('ChessHelper installed to your Home Screen!');
-      }
-    } else {
-      notify('In Chrome on Android, tap ⋮ (top right) → "Add to Home screen" or "Install app".');
-    }
-  };
-
-  // Persist library + compact Stockfish/AI game analyses to localStorage
-  useEffect(() => {
-    try {
-      const compact = games.slice(0, 400).map((g) => ({
-        uniqueKey: g.uniqueKey,
-        endTime: g.endTime,
-        timeClass: g.timeClass,
-        pgn: g.pgn,
-        savedAnalysis: serializeGameAnalysis(g),
-      }));
-      localStorage.setItem('ch_games_library', JSON.stringify(compact));
-    } catch (e) {
-      console.warn('Local cache quota reached:', e);
-    }
-  }, [games]);
-
-  useEffect(() => {
-    localStorage.setItem('ch_worker_url', workerEndpoint);
-  }, [workerEndpoint]);
-
-  useEffect(() => {
-    localStorage.setItem('ch_gemini_key', directGeminiKey);
-  }, [directGeminiKey]);
-
-  const saveGamesToFirestore = async (currentUser, gameObjects) => {
-    if (!currentUser || gameObjects.length === 0) return;
-    try {
-      for (let i = 0; i < gameObjects.length; i += 400) {
-        const slice = gameObjects.slice(i, i + 400);
-        const batch = writeBatch(db);
-        for (const g of slice) {
-          const ref = doc(db, 'users', currentUser.uid, 'games', g.id);
-          const payload = {
-            uniqueKey: g.uniqueKey,
-            endTime: g.endTime || 0,
-            timeClass: g.timeClass || '',
-            pgn: g.pgn,
-          };
-          const serialized = serializeGameAnalysis(g);
-          if (serialized) {
-            payload.savedAnalysis = serialized;
-          }
-          batch.set(ref, payload, { merge: true });
-        }
-        await batch.commit();
-      }
-      setCloudStatus('Firestore Synced');
-    } catch (err) {
-      console.warn('Firestore save warning:', err);
-      setCloudStatus('Local Only');
-    }
-  };
-
-  const saveSingleGameAnalysisToFirestore = async (currentUser, analyzedGame) => {
-    if (!currentUser || !analyzedGame) return;
-    try {
-      const serialized = serializeGameAnalysis(analyzedGame);
-      if (!serialized) return;
-      const ref = doc(db, 'users', currentUser.uid, 'games', analyzedGame.id);
-      await setDoc(
-        ref,
-        {
-          uniqueKey: analyzedGame.uniqueKey,
-          endTime: analyzedGame.endTime || 0,
-          timeClass: analyzedGame.timeClass || '',
-          pgn: analyzedGame.pgn,
-          savedAnalysis: serialized,
-        },
-        { merge: true }
-      );
-      setCloudStatus('Firestore Synced');
-    } catch (err) {
-      console.warn('Could not persist game analysis to Firestore:', err);
-    }
-  };
-
-  const saveMultiGameAuditToStorage = async (currentUser, auditPayload) => {
-    try {
-      localStorage.setItem('ch_latest_audit', JSON.stringify(auditPayload));
-    } catch (e) {
-      console.warn('Local audit save warning:', e);
-    }
-    if (!currentUser) return;
-    try {
-      const auditRef = doc(db, 'users', currentUser.uid, 'audits', 'latest');
-      await setDoc(
-        auditRef,
-        {
-          ...auditPayload,
-          updatedAt: Date.now(),
-        },
-        { merge: true }
-      );
-      setCloudStatus('Firestore Synced');
-    } catch (err) {
-      console.warn('Could not persist multi-game audit to Firestore:', err);
-    }
-  };
-
-  useEffect(() => {
-    const unsub = onAuthStateChanged(auth, async (currentUser) => {
-      setUser(currentUser);
-      setAuthLoading(false);
-
-      if (currentUser && !bootHydrationDone.current) {
-        bootHydrationDone.current = true;
-        setLoadingCloudLibrary(true);
-        try {
-          const profileRef = doc(db, 'users', currentUser.uid);
-          const profileSnap = await getDoc(profileRef);
-          let resolvedUsername = savedChessComUser;
-
-          if (profileSnap.exists()) {
-            const pData = profileSnap.data();
-            if (pData.chessComUsername) {
-              resolvedUsername = pData.chessComUsername;
-              setSavedChessComUser(resolvedUsername);
-              setUsernameInput(resolvedUsername);
-              localStorage.setItem('ch_chesscom_user', resolvedUsername);
-            }
-          }
+function estimateEloFromAcpl(avgCpLoss, anchorRating = null) {
+  const cp = Math.max(5, Math.min(250, Number(avgCpLoss) || 65));
+  // Inverse mapping: lower centipawn loss => higher estimated Elo
+  const rawEst = 2400 * Math.exp(-0.0085 * cp) + 250;
+  let blended = rawEst;
+  if (anchorRating && Number.isFinite(anchorRating) && anchorRating > 100) {
+    blended = rawEst * 0.6 + anchorRating * 0.4;
+  }
+  return Math.max(100, Math.min(2800, Math.round(blended / 10) * 10));
+}
 
           // Load persisted multi-game audit if present in Firestore
           try {
@@ -1587,6 +1355,8 @@ Explain in 3 concise, plain-English bullet points: (1) what ${currentFrame.san} 
     let totalUserMoves = 0;
     let totalGameLengthMoves = 0;
     let reusedCount = 0;
+    let userRatingSum = 0;
+    let userRatingCount = 0;
 
     try {
       for (let gIdx = 0; gIdx < targetGames.length; gIdx++) {
@@ -1608,6 +1378,15 @@ Explain in 3 concise, plain-English bullet points: (1) what ${currentFrame.san} 
         const userIsBlack =
           playerLower && game.black.toLowerCase() === playerLower;
         const userColor = userIsBlack ? 'b' : 'w';
+
+        const gameUserElo = parseInt(
+          userColor === 'w' ? game.whiteElo : game.blackElo,
+          10
+        );
+        if (Number.isFinite(gameUserElo) && gameUserElo > 100) {
+          userRatingSum += gameUserElo;
+          userRatingCount += 1;
+        }
 
         let outcome = 'draw';
         if (game.result === '1-0') outcome = userColor === 'w' ? 'win' : 'loss';
@@ -1768,6 +1547,22 @@ Explain in 3 concise, plain-English bullet points: (1) what ${currentFrame.san} 
       majorBlunders: data.blunders,
     }));
 
+    const totalCpLossAllPhases =
+      phaseMetrics.Opening.cpLossSum +
+      phaseMetrics.Middlegame.cpLossSum +
+      phaseMetrics.Endgame.cpLossSum;
+    const totalMovesAllPhases =
+      phaseMetrics.Opening.moves +
+      phaseMetrics.Middlegame.moves +
+      phaseMetrics.Endgame.moves;
+    const overallAvgCpLoss =
+      totalMovesAllPhases > 0
+        ? Math.round(totalCpLossAllPhases / totalMovesAllPhases)
+        : 0;
+    const avgActualRating =
+      userRatingCount > 0 ? Math.round(userRatingSum / userRatingCount) : null;
+    const estimatedElo = estimateEloFromAcpl(overallAvgCpLoss, avgActualRating);
+
     const newlyScannedGames = targetGames.filter((g) => g.analyzed);
     if (newlyScannedGames.length > 0) {
       const updatedMap = new Map(newlyScannedGames.map((ng) => [ng.id, ng]));
@@ -1785,6 +1580,9 @@ Explain in 3 concise, plain-English bullet points: (1) what ${currentFrame.san} 
         avgGameLengthMoves: Math.round(totalGameLengthMoves / Math.max(1, targetGames.length)),
         forcingMoveRatePct: Math.round((totalCapturesOrChecks / Math.max(1, totalUserMoves)) * 100),
         winningAdvantageConversion: `${winningPositionsConverted}/${winningPositionsReached} games (+2.0 or better converted to wins)`,
+        overallAvgCpLoss,
+        avgActualRating,
+        estimatedElo,
         phaseBreakdown,
       },
       openingLeakRates: openingLeakSummary,
@@ -2657,11 +2455,29 @@ EXACT JSON SCHEMA:
               <div className="w-full max-w-[460px] mt-1 bg-[#1D1916] border border-[#302923] rounded-xl p-2.5">
                 <div className="flex items-center justify-between text-[10px] font-mono text-[#9E9388] mb-1">
                   <span>EVALUATION CURVE (TAP TO JUMP)</span>
-                  {activeGame.userAccuracy !== null && (
-                    <span className="text-[#6BB584] font-bold">
-                      Accuracy: {activeGame.userAccuracy}%
-                    </span>
-                  )}
+                  {activeGame.userAccuracy !== null && (() => {
+                    const isBlackUser =
+                      savedChessComUser &&
+                      activeGame.black.toLowerCase() === savedChessComUser.toLowerCase();
+                    const gameEloAnchor = parseInt(
+                      isBlackUser ? activeGame.blackElo : activeGame.whiteElo,
+                      10
+                    );
+                    const gameEstElo = estimateEloFromAccuracy(
+                      activeGame.userAccuracy,
+                      Number.isFinite(gameEloAnchor) ? gameEloAnchor : null
+                    );
+                    return (
+                      <span className="flex items-center gap-2">
+                        <span className="text-[#6BB584] font-bold">
+                          Accuracy: {activeGame.userAccuracy}%
+                        </span>
+                        <span className="text-[#E6A15C] font-bold bg-[#2B2219] border border-[#473728] px-1.5 py-0.5 rounded">
+                          Est. ~{gameEstElo}
+                        </span>
+                      </span>
+                    );
+                  })()}
                 </div>
                 <svg
                   viewBox={`0 0 ${Math.max(10, activeGame.frames.length - 1)} 40`}
@@ -3079,6 +2895,19 @@ EXACT JSON SCHEMA:
 
                 {telemetryDossier?.styleTelemetry && (
                   <div className="flex flex-wrap gap-2 text-[11px] font-mono">
+                    {telemetryDossier.styleTelemetry.estimatedElo && (
+                      <div className="bg-[#241E17] border border-[#4F3D29] px-3 py-2 rounded-xl">
+                        <div className="text-[#E6A15C] text-[10px]">Estimated Elo</div>
+                        <div className="font-bold text-[#F3EFEA]">
+                          ~{telemetryDossier.styleTelemetry.estimatedElo}
+                          {telemetryDossier.styleTelemetry.avgActualRating && (
+                            <span className="text-[#9E9388] font-normal ml-1">
+                              (Actual: {telemetryDossier.styleTelemetry.avgActualRating})
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    )}
                     <div className="bg-[#141210] border border-[#2E2722] px-3 py-2 rounded-xl">
                       <div className="text-[#8E8378] text-[10px]">Forcing Moves</div>
                       <div className="font-bold text-[#F3EFEA]">
