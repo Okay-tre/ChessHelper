@@ -687,6 +687,234 @@ function estimateEloFromAcpl(avgCpLoss, anchorRating = null) {
   return Math.max(100, Math.min(2800, Math.round(blended / 10) * 10));
 }
 
+// ============================================================================
+// MAIN APPLICATION COMPONENT
+// ============================================================================
+export default function App() {
+  const [user, setUser] = useState(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [authError, setAuthError] = useState('');
+
+  const [games, setGames] = useState(() => {
+    try {
+      const cached = localStorage.getItem('ch_games_library');
+      if (!cached) return [];
+      const parsed = JSON.parse(cached);
+      if (!Array.isArray(parsed)) return [];
+      return parsed.map((item, idx) =>
+        parseSinglePgn(item.pgn, idx, {
+          url: item.uniqueKey || item.id,
+          end_time: item.endTime || 0,
+          time_class: item.timeClass || '',
+          savedAnalysis: item.savedAnalysis || null,
+        })
+      );
+    } catch {
+      return [];
+    }
+  });
+
+  const [selectedGameId, setSelectedGameId] = useState('');
+  const [currentPly, setCurrentPly] = useState(0);
+  const [flipped, setFlipped] = useState(false);
+  const [activeTab, setActiveTab] = useState('review');
+  const [gameFilter, setGameFilter] = useState('');
+  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+
+  const [savedChessComUser, setSavedChessComUser] = useState(
+    () => localStorage.getItem('ch_chesscom_user') || ''
+  );
+  const [usernameInput, setUsernameInput] = useState(
+    () => localStorage.getItem('ch_chesscom_user') || ''
+  );
+  const [syncingGames, setSyncingGames] = useState(false);
+  const [syncProgress, setSyncProgress] = useState('');
+  const [cloudStatus, setCloudStatus] = useState('Local Cache');
+  const [loadingCloudLibrary, setLoadingCloudLibrary] = useState(false);
+
+  const [workerEndpoint, setWorkerEndpoint] = useState(
+    () => localStorage.getItem('ch_worker_url') || DEFAULT_WORKER_URL
+  );
+  const [directGeminiKey, setDirectGeminiKey] = useState(
+    () => localStorage.getItem('ch_gemini_key') || ''
+  );
+
+  const [analyzingProgress, setAnalyzingProgress] = useState(null);
+  const [generatingNarrative, setGeneratingNarrative] = useState(false);
+  const [activeHighlightIdx, setActiveHighlightIdx] = useState(-1);
+  const [loadingMoveExplain, setLoadingMoveExplain] = useState(false);
+  const [moveExplanation, setMoveExplanation] = useState('');
+  const [inspectedCard, setInspectedCard] = useState(null);
+
+  const [auditSampleSize, setAuditSampleSize] = useState(15);
+  const [loadingLongTerm, setLoadingLongTerm] = useState(false);
+  const [batchScanStatus, setBatchScanStatus] = useState('');
+  const [insightError, setInsightError] = useState('');
+  const [telemetryDossier, setTelemetryDossier] = useState(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('ch_latest_audit') || 'null');
+      return saved?.telemetryDossier || null;
+    } catch {
+      return null;
+    }
+  });
+  const [styleProfile, setStyleProfile] = useState(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('ch_latest_audit') || 'null');
+      return saved?.styleProfile || null;
+    } catch {
+      return null;
+    }
+  });
+  const [insightCards, setInsightCards] = useState(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('ch_latest_audit') || 'null');
+      return Array.isArray(saved?.insightCards) ? saved.insightCards : [];
+    } catch {
+      return [];
+    }
+  });
+
+  const [showImportModal, setShowImportModal] = useState(false);
+  const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [bulkPgnInput, setBulkPgnInput] = useState('');
+  const [toast, setToast] = useState('');
+  const toastTimerRef = useRef(null);
+  const deferredInstallPromptRef = useRef(null);
+
+  const notify = (msg) => {
+    setToast(msg);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setToast(''), 4000);
+  };
+
+  useEffect(() => {
+    const onBeforeInstall = (e) => {
+      e.preventDefault();
+      deferredInstallPromptRef.current = e;
+    };
+    window.addEventListener('beforeinstallprompt', onBeforeInstall);
+    return () => window.removeEventListener('beforeinstallprompt', onBeforeInstall);
+  }, []);
+
+  const handleInstallAndroidApp = async () => {
+    if (deferredInstallPromptRef.current) {
+      deferredInstallPromptRef.current.prompt();
+      await deferredInstallPromptRef.current.userChoice;
+      deferredInstallPromptRef.current = null;
+    } else {
+      notify('In Chrome, tap the 3-dot menu → "Add to Home screen" to install.');
+    }
+  };
+
+  useEffect(() => {
+    localStorage.setItem('ch_worker_url', workerEndpoint);
+  }, [workerEndpoint]);
+
+  useEffect(() => {
+    localStorage.setItem('ch_gemini_key', directGeminiKey);
+  }, [directGeminiKey]);
+
+  useEffect(() => {
+    try {
+      const compact = games.slice(0, 120).map((g) => ({
+        id: g.id,
+        uniqueKey: g.uniqueKey,
+        endTime: g.endTime,
+        timeClass: g.timeClass,
+        pgn: g.pgn,
+        savedAnalysis: serializeGameAnalysis(g),
+      }));
+      localStorage.setItem('ch_games_library', JSON.stringify(compact));
+    } catch (err) {
+      console.warn('Could not persist games to localStorage:', err);
+    }
+  }, [games]);
+
+  const saveGamesToFirestore = async (currentUser, gamesList) => {
+    if (!currentUser || !gamesList?.length) return;
+    try {
+      const batch = writeBatch(db);
+      gamesList.slice(0, 400).forEach((g) => {
+        const ref = doc(db, 'users', currentUser.uid, 'games', g.id);
+        batch.set(
+          ref,
+          {
+            uniqueKey: g.uniqueKey,
+            endTime: g.endTime || 0,
+            timeClass: g.timeClass || '',
+            pgn: g.pgn,
+            savedAnalysis: serializeGameAnalysis(g),
+            updatedAt: Date.now(),
+          },
+          { merge: true }
+        );
+      });
+      await batch.commit();
+      setCloudStatus('Firestore Synced');
+    } catch (err) {
+      console.warn('Firestore batch save warning:', err);
+    }
+  };
+
+  const saveSingleGameAnalysisToFirestore = async (currentUser, gameObj) => {
+    if (!currentUser || !gameObj) return;
+    try {
+      const ref = doc(db, 'users', currentUser.uid, 'games', gameObj.id);
+      await setDoc(
+        ref,
+        {
+          uniqueKey: gameObj.uniqueKey,
+          endTime: gameObj.endTime || 0,
+          timeClass: gameObj.timeClass || '',
+          pgn: gameObj.pgn,
+          savedAnalysis: serializeGameAnalysis(gameObj),
+          updatedAt: Date.now(),
+        },
+        { merge: true }
+      );
+      setCloudStatus('Firestore Synced');
+    } catch (err) {
+      console.warn('Could not save game analysis to Firestore:', err);
+    }
+  };
+
+  const saveMultiGameAuditToStorage = async (currentUser, auditPayload) => {
+    try {
+      localStorage.setItem('ch_latest_audit', JSON.stringify(auditPayload));
+    } catch (err) {
+      console.warn('Could not save audit to localStorage:', err);
+    }
+    if (!currentUser) return;
+    try {
+      await setDoc(
+        doc(db, 'users', currentUser.uid, 'audits', 'latest'),
+        { ...auditPayload, updatedAt: Date.now() },
+        { merge: true }
+      );
+    } catch (err) {
+      console.warn('Could not save audit to Firestore:', err);
+    }
+  };
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (currentUser) => {
+      setUser(currentUser);
+      setAuthLoading(false);
+
+      if (currentUser) {
+        setLoadingCloudLibrary(true);
+        try {
+          const userDocRef = doc(db, 'users', currentUser.uid);
+          const userSnap = await getDoc(userDocRef);
+          let resolvedUsername = savedChessComUser;
+          if (userSnap.exists() && userSnap.data().chessComUsername) {
+            resolvedUsername = userSnap.data().chessComUsername;
+            setSavedChessComUser(resolvedUsername);
+            setUsernameInput(resolvedUsername);
+            localStorage.setItem('ch_chesscom_user', resolvedUsername);
+          }
+
           // Load persisted multi-game audit if present in Firestore
           try {
             const auditRef = doc(db, 'users', currentUser.uid, 'audits', 'latest');
